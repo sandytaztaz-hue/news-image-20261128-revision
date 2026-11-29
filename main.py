@@ -954,7 +954,7 @@ ALSO = [
     (16, "N. AMERICA", "Los Angeles",
      "Magnitude 7.0 quake strikes off the coast", "Reuters"),
     (17, "LATIN AM.", "Brasilia",
-     "Lula picks banker Trabuco as finance minister", "La Naci\u00f3n"),
+     "Lula picks banker Trabuco as finance minister", "La Nacion"),
     (18, "LATIN AM.", "Caracas",
      "Venezuela to repeal opposition ban law", "Al Jazeera"),
     (19, "LATIN AM.", "Buenos Aires",
@@ -1297,7 +1297,7 @@ def draw_map(x0, y0, x1, y1):
         py = my0 + fy * mh
         circle(px, py, 6, RED)
         draw_text(px, py + 3, str(num), 7.5, "bold", WHITE, "c")
-    draw_lines(x0, y1 - 22, MAP_LEGEND, 9.5, "reg", INK, 11.5)
+    draw_lines(x0 + 8, y1 - 17, MAP_LEGEND, 9.0, "reg", INK, 11.0)
 
 
 def draw_footer_right(x0, y0, x1, y1):
