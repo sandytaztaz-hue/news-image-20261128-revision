@@ -1312,7 +1312,7 @@ def build():
     total = sum(text_width("%s %d" % c, 12, bold=True) + 16 for c in CHIPS)
     total += 9 * 5
     cs = 12.0
-    pad = 8.0
+    pad = 10.0
     while total > W - 20 and cs > 10.5:
         cs -= 0.5
         total = sum(text_width("%s %d" % c, cs, bold=True) + 2 * pad
@@ -1326,7 +1326,7 @@ def build():
                   (255, 255, 255), bold=True)
         cx += cw + 5
     # ---- UTC strip: SIX ENTRIES ON ONE LINE, auto-fit
-    utc = "IN UTC · " + " · ".join(UTC_ENTRIES)
+    utc = "SATURDAY IN UTC · " + " · ".join(UTC_ENTRIES)
     cv.rect(0, 122, W, 17, NAVY)
     us = fit_size(utc, W - 16, 12.5, 10.5)
     draw_text(cv, W / 2, 134.6, utc, us, (255, 255, 255), align="center")
