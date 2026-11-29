@@ -1028,35 +1028,37 @@ HEROES = [
                 "Asadabad blew up on Saturday.",
      "why": "Officials blame depot carelessness.",
      "source": "BBC \u00b7 NPR", "tag": "REPORTED"},
-    {"num": 2, "place": "MAGWAY", "field": "WAR", "scene": "magway",
+    {"num": 2, "place": "TAIPEI", "field": "ELECTION", "scene": "taipei",
+     "stat": "KMT HOLDS TAIPEI",
+     "headline": "Taiwan opposition holds Taipei as ruling party gains",
+     "summary": "The KMT kept Taipei and New Taipei; the DPP nearly "
+                "doubled its seats.",
+     "why": "The DPP nearly doubled its seats.",
+     "source": "THE GUARDIAN", "tag": "CONFIRMED"},
+    {"num": 3, "place": "MELBOURNE", "field": "ELECTION",
+     "scene": "melbourne", "stat": "LABOR OUT \u00b7 12 YRS",
+     "headline": "Labor loses Victoria after 12 years",
+     "summary": "Coalition wins a majority; Premier Ben Carroll "
+                "concedes and loses his seat.",
+     "why": "Coalition wins a majority.",
+     "source": "THE GUARDIAN", "tag": "CONFIRMED"},
+]
+
+MEDIUMS = [
+    {"num": 4, "place": "MAGWAY", "field": "WAR", "scene": "magway",
      "stat": "30+ DEAD",
      "headline": "Myanmar airstrike on school kills at least 30",
      "summary": "Four 500-pound bombs hit a school and monastery, "
                 "the opposition said on Saturday.",
      "why": "Reported Saturday; toll unverified.",
      "source": "REUTERS", "tag": "REPORTED"},
-    {"num": 3, "place": "KYIV", "field": "WAR", "scene": "kyiv",
+    {"num": 5, "place": "KYIV", "field": "WAR", "scene": "kyiv",
      "stat": "1,246 DOWNED \u2014 CLAIM",
      "headline": "Russia says it downed 1,246 Ukrainian drones",
      "summary": "Moscow claims a near-record night; Ukraine reports "
                 "nine killed, Kyiv hit.",
      "why": "Ukraine also hit three refineries.",
      "source": "REUTERS", "tag": "CLAIM"},
-]
-
-MEDIUMS = [
-    {"num": 4, "place": "TAIPEI", "field": "ELECTION", "scene": "taipei",
-     "stat": "KMT HOLDS TAIPEI",
-     "headline": "Taiwan opposition holds Taipei as ruling party gains",
-     "summary": "The KMT kept Taipei and New Taipei; the DPP nearly "
-                "doubled its seats.",
-     "source": "THE GUARDIAN", "tag": "CONFIRMED"},
-    {"num": 5, "place": "MELBOURNE", "field": "ELECTION",
-     "scene": "melbourne", "stat": "LABOR OUT \u00b7 12 YRS",
-     "headline": "Labor loses Victoria after 12 years",
-     "summary": "Coalition wins a majority; Premier Ben Carroll "
-                "concedes and loses his seat.",
-     "source": "THE GUARDIAN", "tag": "CONFIRMED"},
     {"num": 6, "place": "GAZA CITY", "field": "WAR", "scene": "gaza",
      "stat": "MSF CLINIC HIT",
      "headline": "Funerals for two MSF guards killed in Gaza strike",
@@ -1123,8 +1125,8 @@ ALSO = [
          "secrets (BBC)"),
     (16, "Los Angeles \u2014 M5.0 quake strikes off Manhattan Beach "
          "(USGS)"),
-    (17, "Brasilia \u2014 Lula picks Trabuco as finance minister "
-         "(La Naci\u00f3n)"),
+    (17, "Bras\u00edlia \u2014 Lula picks banker Trabuco as finance "
+         "minister (La Naci\u00f3n)"),
     (18, "Caracas \u2014 Venezuela to repeal opposition ban law "
          "(Al Jazeera)"),
     (19, "Mexico City \u2014 Albanese lands after Costa Rica barred her "
@@ -1153,7 +1155,7 @@ ALSO = [
          "Congo (France 24)"),
     (33, "Bissau \u2014 Junta delays elections to 2028 (Africanews)"),
     (34, "Algiers \u2014 Algeria votes locally, 21.9% turnout (APS)"),
-    (35, "Tiruparankundram \u2014 Karthigai Deepam lit under court "
+    (35, "Tiruvannamalai \u2014 Karthigai Deepam lit under court "
          "receivers (PTI)"),
     (36, "Bangkok \u2014 Thailand to ban Myanmar mining chemicals "
          "(Reuters)"),
@@ -1175,12 +1177,13 @@ ALSO = [
 ]
 
 MAP_PINS = [
-    (1, "Asadabad", 71, 19), (2, "Magway", 78, 26), (3, "Kyiv", 55, 10),
-    (4, "Taipei", 87, 24), (5, "Melbourne", 90, 43),
-    (6, "Gaza City", 58, 20), (7, "Riyadh", 63, 25),
-    (8, "New York", 17, 13), (9, "Entebbe", 58, 31),
-    (10, "Falklands", 28, 44), (11, "Crete", 52, 17),
-    (12, "New York", 25, 19), (13, "Peru", 22, 33),
+    (1, "Asadabad", 67, 16), (2, "Taipei", 82.5, 20.3),
+    (3, "Melbourne", 87, 44), (4, "Magway", 74, 21),
+    (5, "Kyiv", 56, 10), (6, "Gaza City", 58, 18),
+    (7, "Riyadh", 62, 22), (8, "New York", 27, 14),
+    (9, "Entebbe", 56, 30), (10, "Falklands", 33, 49.5),
+    (11, "Crete", 54.2, 17.1), (12, "New York", 23, 13),
+    (13, "Peru", 27, 35),
 ]
 
 STILL_TO_COME = ("Spain votes Sun 29 Nov \u00b7 Estonia closes Russia "
@@ -1207,6 +1210,8 @@ HOW_SURE = ("HOW SURE: OFFICIAL an authority\u2019s own word or count "
 GLYPHS["\u2019"] = (20, GLYPHS["'"][1])
 GLYPHS["\u00f3"] = (48, GLYPHS["o"][1] +
                     [([(34, 4), (42, 12)], "m")])
+GLYPHS["\u00ed"] = (26, GLYPHS["i"][1] +
+                    [([(14, 4), (22, 12)], "m")])
 GLYPHS["&"] = _glyph(52, [("A", (26, 22, 13, 10, 0, 360), "m"),
                           ("L", [(36, 28), (16, 52)], "m"),
                           ("L", [(16, 52), (40, 52)], "m")])
@@ -1256,8 +1261,8 @@ def _labeled(cv, x, y, label, text, size, width, leading, max_lines,
     return y + len(lines) * leading
 
 
-PLACE_COLORS = {1: _rgb("a01c5c"), 2: _rgb("0e7a6b"), 3: _rgb("2b5ea7"),
-                4: _rgb("7a3fa0"), 5: _rgb("3a9e4f"), 6: _rgb("8a4b1f"),
+PLACE_COLORS = {1: _rgb("a01c5c"), 2: _rgb("7a3fa0"), 3: _rgb("3a9e4f"),
+                4: _rgb("0e7a6b"), 5: _rgb("2b5ea7"), 6: _rgb("8a4b1f"),
                 7: _rgb("8a4b1f"), 8: _rgb("b3271e"), 9: _rgb("a67c00"),
                 10: _rgb("c96a1e"), 11: _rgb("2b5ea7"),
                 12: _rgb("b3271e"), 13: _rgb("c96a1e")}
@@ -1336,7 +1341,7 @@ def _chips(cv, x, y, w):
 def _map(cv, x, y, w, h):
     cv.rect(x, y, w, h, _rgb("dce9f2"))
     _box(cv, x, y, w, h)
-    # rough continents, in map-local 0..100 by 0..52 space
+    # continents, in map-local 0..100 by 0..52 space
     def mx(u):
         return x + 6 + u / 100.0 * (w - 12)
 
@@ -1346,17 +1351,29 @@ def _map(cv, x, y, w, h):
     def land(pts):
         cv.poly([(mx(u), my(v)) for (u, v) in pts], _rgb("b9c9a4"))
 
-    land([(2, 14), (10, 6), (22, 6), (30, 12), (26, 18), (18, 22),
-          (22, 28), (12, 30), (6, 24), (2, 20)])                # N America
-    land([(20, 32), (28, 30), (32, 38), (28, 48), (23, 46),
-          (19, 38)])                                             # S America
-    land([(45, 8), (56, 6), (60, 11), (56, 16), (49, 17), (45, 13)])
+    land([(1, 4), (6, 2), (17, 2), (24, 4), (31, 8), (32, 11), (28, 13),
+          (25, 20), (22, 22), (23, 24), (25, 27), (20, 23), (16, 19),
+          (13, 14), (12, 10), (8, 6)])                          # N America
+    land([(26, 26), (33, 28), (37, 33), (34, 41), (31, 45), (28, 50),
+          (27, 48), (27, 38), (26, 35), (25, 30)])               # S America
+    land([(44, 13), (45, 16), (49, 15), (52, 14), (54, 15), (57, 13),
+          (58, 9), (57, 5), (53, 2), (49, 5), (47, 9), (45, 11)])
                                                                  # Europe
-    land([(47, 21), (57, 19), (63, 25), (61, 33), (56, 42), (51, 38),
-          (48, 29), (46, 24)])                                   # Africa
-    land([(61, 6), (74, 4), (88, 7), (96, 12), (94, 20), (86, 24),
-          (82, 30), (74, 27), (68, 20), (62, 14)])               # Asia
-    land([(83, 41), (93, 39), (96, 44), (90, 48), (84, 46)])     # Australia
+    land([(46, 16), (48, 15), (50, 15), (56, 18), (58, 21), (61, 26),
+          (58, 32), (56, 40), (53, 44), (51, 37), (43, 24), (44, 18)])
+                                                                 # Africa
+    land([(55, 17), (58, 14), (60, 13), (64, 6), (67, 1), (92, 2),
+          (95, 7), (90, 11), (84, 14), (81, 14), (81, 20), (77, 25),
+          (76, 29), (70, 27), (66, 21), (64, 21), (60, 24), (59, 19)])
+                                                                 # Asia
+    land([(79, 39), (84, 35), (88, 38), (90, 41), (89, 45), (86, 45),
+          (79, 44), (79, 40)])                                   # Australia
+    land([(81.8, 19.3), (83.2, 19.3), (83.2, 21.3), (81.8, 21.3)])
+                                                                 # Taiwan
+    land([(53, 16.5), (55.5, 16.5), (55.5, 17.8), (53, 17.8)])
+                                                                 # Crete
+    land([(32, 48.8), (34, 48.8), (34, 50.3), (32, 50.3)])
+                                                                 # Falklands
     for (num, _name, u, v) in MAP_PINS:
         px = mx(u)
         py = my(v)
@@ -1440,8 +1457,8 @@ def build():
               GREY)
     _map(cv, mx, by + 16, 470, 108)
     ly = by + 130
-    legend = ("1 Asadabad \u00b7 2 Magway \u00b7 3 Kyiv \u00b7 4 Taipei "
-              "\u00b7 5 Melbourne \u00b7 6 Gaza City \u00b7 7 Riyadh \u00b7 "
+    legend = ("1 Asadabad \u00b7 2 Taipei \u00b7 3 Melbourne \u00b7 4 Magway "
+              "\u00b7 5 Kyiv \u00b7 6 Gaza City \u00b7 7 Riyadh \u00b7 "
               "8 New York \u00b7 9 Entebbe \u00b7 10 Falklands \u00b7 "
               "11 Crete \u00b7 12 New York \u00b7 13 Peru")
     draw_wrapped(cv, mx, ly, legend, 8.0, "sans", _rgb("3a352c"), 470,
