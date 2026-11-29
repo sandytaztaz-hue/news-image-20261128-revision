@@ -1,1501 +1,1200 @@
 #!/usr/bin/env python3
-"""One Saturday, the Whole World.
+"""One Saturday, the Whole World — broadsheet of 28 November 2026.
 
-A program that draws a single 1024x1024 broadsheet image summing up the
-world news of Saturday 28 November 2026 and writes it to /output/entry.png.
+Draws a 1024x1024 newspaper front page summing up 44 news stories from
+Saturday 28 November 2026 (UTC): 3 hero stories, 10 medium stories, 31
+short stories, a map of where it happened, a day-in-numbers panel and the
+date-check / how-sure footers. Every letter is drawn from a hand-authored
+stroke font defined below, every picture is a layered vector scene with
+real depth (gradient skies, gradient ground, cast shadows, two-face
+buildings, highlight strokes, atmospheric perspective). Python standard
+library only; the same bytes come out on every run.
 
-Standard library only. No network, no clock, no randomness, no system
-fonts: every letterform is a vector outline authored here, every picture
-is a layered vector scene, and the whole page is rendered with
-supersampling and box-downsampled so every edge is smooth. Running the
-program twice writes byte-identical output.
+Run:  python3 main.py        (writes /output/entry.png, or
+                              $MAKEFUN_OUTPUT_DIR/entry.png when set)
 """
-
-import math
 import os
 import struct
-import sys
 import zlib
 
-W = 1024
-H = 1024
-SS = 2  # supersampling factor
-
+W, H = 1024, 1024
 
 # ---------------------------------------------------------------- canvas
 
-def _rgb(hexcol):
-    return (int(hexcol[0:2], 16), int(hexcol[2:4], 16), int(hexcol[4:6], 16))
+def _clamp(v, lo=0, hi=255):
+    return lo if v < lo else hi if v > hi else v
 
 
-INK = _rgb("1a1a1a")
-PAPER = _rgb("f7f1e3")
-PAPER2 = _rgb("f2ead6")
-NAVY = _rgb("1d2b4a")
-NAVY2 = _rgb("16223c")
-RED = _rgb("b3271e")
-RED2 = _rgb("8f1d16")
-WHITE = _rgb("ffffff")
-GREY = _rgb("6b6558")
-RULE = _rgb("3a352c")
+def _mix(a, b, t):
+    return tuple(_clamp(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+def _shade(c, f):
+    """Multiply colour by f (f<1 darkens, f>1 lightens toward white)."""
+    if f < 1:
+        return tuple(_clamp(round(v * f)) for v in c)
+    return tuple(_clamp(round(v + (255 - v) * (f - 1))) for v in c)
+
+
+def _hex(s):
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
 
 
 class Canvas:
-    def __init__(self, w, h, ss):
-        self.w = w
-        self.h = h
-        self.ss = ss
-        self.pw = w * ss
-        self.ph = h * ss
-        self.buf = bytearray(self.pw * self.ph * 3)
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.px = bytearray(bg) * (w * h)
 
-    def _px(self, x, y):
-        return (int(y) * self.pw + int(x)) * 3
+    def set(self, x, y, c):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.px[i], self.px[i + 1], self.px[i + 2] = c
 
-    def fill(self, color):
-        row = bytes(color) * self.pw
-        for y in range(self.ph):
-            off = y * self.pw * 3
-            self.buf[off:off + len(row)] = row
-
-    def rect(self, x, y, w, h, color):
-        x0 = max(0, int(math.floor(x * self.ss)))
-        y0 = max(0, int(math.floor(y * self.ss)))
-        x1 = min(self.pw, int(math.ceil((x + w) * self.ss)))
-        y1 = min(self.ph, int(math.ceil((y + h) * self.ss)))
+    def fill(self, x, y, w, h, c):
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(self.w, x + w), min(self.h, y + h)
         if x1 <= x0 or y1 <= y0:
             return
-        row = bytes(color) * (x1 - x0)
-        stride = self.pw * 3
+        row = bytes(c) * (x1 - x0)
         for yy in range(y0, y1):
-            off = yy * stride + x0 * 3
-            self.buf[off:off + len(row)] = row
+            i = (yy * self.w + x0) * 3
+            self.px[i:i + len(row)] = row
 
     def vgrad(self, x, y, w, h, top, bot):
-        """Vertical gradient rectangle."""
-        y0 = max(0, int(math.floor(y * self.ss)))
-        y1 = min(self.ph, int(math.ceil((y + h) * self.ss)))
-        x0 = max(0, int(math.floor(x * self.ss)))
-        x1 = min(self.pw, int(math.ceil((x + w) * self.ss)))
-        if x1 <= x0 or y1 <= y0:
+        """Vertical gradient, deeper at the top, pale at the horizon."""
+        for yy in range(max(0, y), min(self.h, y + h)):
+            t = (yy - y) / max(1, h - 1)
+            self.fill(x, yy, w, 1, _mix(top, bot, t))
+
+    def hgrad(self, x, y, w, h, left, right):
+        for xx in range(max(0, x), min(self.w, x + w)):
+            t = (xx - x) / max(1, w - 1)
+            self.fill(xx, y, 1, h, _mix(left, right, t))
+
+    def disc(self, cx, cy, r, c):
+        cx, cy = int(cx), int(cy)
+        r = int(r)
+        if r < 0:
             return
-        span = max(1, y1 - y0 - 1)
-        stride = self.pw * 3
-        for yy in range(y0, y1):
-            t = (yy - y0) / span
-            c = tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3))
-            row = bytes(c) * (x1 - x0)
-            off = yy * stride + x0 * 3
-            self.buf[off:off + len(row)] = row
+        for yy in range(cy - r, cy + r + 1):
+            d = r * r - (yy - cy) ** 2
+            if d >= 0:
+                dx = int(d ** 0.5)
+                self.fill(cx - dx, yy, 2 * dx + 1, 1, c)
 
-    def hline(self, x, y, w, color, th=1.0):
-        self.rect(x, y, w, th, color)
-
-    def vline(self, x, y, h, color, th=1.0):
-        self.rect(x, y, th, h, color)
-
-    def circle(self, cx, cy, r, color):
-        r *= self.ss
-        cx *= self.ss
-        cy *= self.ss
-        x0 = max(0, int(math.floor(cx - r)))
-        x1 = min(self.pw - 1, int(math.ceil(cx + r)))
-        y0 = max(0, int(math.floor(cy - r)))
-        y1 = min(self.ph - 1, int(math.ceil(cy + r)))
-        rr = r * r
-        stride = self.pw * 3
-        for yy in range(y0, y1 + 1):
-            dy = yy + 0.5 - cy
-            dx = math.sqrt(max(0.0, rr - dy * dy))
-            xa = max(x0, int(math.ceil(cx - dx)))
-            xb = min(x1, int(math.floor(cx + dx)))
-            if xb < xa:
-                continue
-            off = yy * stride + xa * 3
-            self.buf[off:off + (xb - xa + 1) * 3] = bytes(color) * (xb - xa + 1)
-
-    def ring(self, cx, cy, r, color, th=1.0):
-        self.circle(cx, cy, r, color)
-        self.circle(cx, cy, max(0.1, r - th), PAPER)
-
-    def poly(self, pts, color):
-        """Fill a polygon; pts are (x, y) in final-page coordinates."""
-        sp = [(x * self.ss, y * self.ss) for (x, y) in pts]
-        if len(sp) < 3:
+    def ellipse(self, cx, cy, rx, ry, c):
+        cx, cy = int(cx), int(cy)
+        rx, ry = int(rx), int(ry)
+        if rx < 0 or ry < 0:
             return
-        ys = [p[1] for p in sp]
-        y0 = max(0, int(math.floor(min(ys))))
-        y1 = min(self.ph - 1, int(math.ceil(max(ys))))
-        stride = self.pw * 3
-        n = len(sp)
+        for yy in range(cy - ry, cy + ry + 1):
+            t = (yy - cy) / max(1, ry)
+            dx = int(rx * (max(0.0, 1 - t * t)) ** 0.5)
+            self.fill(cx - dx, yy, 2 * dx + 1, 1, c)
+
+    def ring(self, cx, cy, r, t, c):
+        cx, cy, r = int(cx), int(cy), int(r)
+        for k in range(t):
+            rr = r - k
+            if rr <= 0:
+                break
+            for yy in range(cy - rr, cy + rr + 1):
+                d = rr * rr - (yy - cy) ** 2
+                if d >= 0:
+                    dx = int(d ** 0.5)
+                    self.set(cx - dx, yy, c)
+                    self.set(cx + dx, yy, c)
+            for xx in range(cx - rr, cx + rr + 1):
+                d = rr * rr - (xx - cx) ** 2
+                if d >= 0:
+                    dy = int(d ** 0.5)
+                    self.set(xx, cy - dy, c)
+                    self.set(xx, cy + dy, c)
+
+    def line(self, x0, y0, x1, y1, c, wd=1):
+        """Thick line with round caps, drawn as a filled quad + end discs."""
+        dx, dy = x1 - x0, y1 - y0
+        ln = (dx * dx + dy * dy) ** 0.5
+        if ln < 0.5:
+            self.disc(x0, y0, max(1, wd // 2), c)
+            return
+        nx, ny = -dy / ln * wd / 2.0, dx / ln * wd / 2.0
+        quad = [(x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
+                (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)]
+        self.poly(quad, c)
+        self.disc(x0, y0, wd / 2.0, c)
+        self.disc(x1, y1, wd / 2.0, c)
+
+    def poly(self, pts, c):
+        """Scanline fill of a simple polygon (float coords allowed)."""
+        if len(pts) < 3:
+            return
+        ys = [p[1] for p in pts]
+        y0, y1 = int(max(0, min(ys))), int(min(self.h - 1, max(ys)))
+        n = len(pts)
         for yy in range(y0, y1 + 1):
-            yc = yy + 0.5
             xs = []
             for i in range(n):
-                x1, y1p = sp[i]
-                x2, y2p = sp[(i + 1) % n]
-                if (y1p <= yc < y2p) or (y2p <= yc < y1p):
-                    t = (yc - y1p) / (y2p - y1p)
-                    xs.append(x1 + t * (x2 - x1))
-            if len(xs) < 2:
-                continue
+                ax, ay = pts[i]
+                bx, by = pts[(i + 1) % n]
+                if (ay <= yy < by) or (by <= yy < ay):
+                    t = (yy + 0.5 - ay) / (by - ay)
+                    xs.append(ax + t * (bx - ax))
             xs.sort()
             for k in range(0, len(xs) - 1, 2):
-                xa = max(0, int(math.ceil(xs[k])))
-                xb = min(self.pw - 1, int(math.floor(xs[k + 1])))
-                if xb < xa:
-                    continue
-                off = yy * stride + xa * 3
-                self.buf[off:off + (xb - xa + 1) * 3] = bytes(color) * (xb - xa + 1)
+                xa, xb = int(xs[k]), int(xs[k + 1])
+                if xb >= xa:
+                    self.fill(xa, yy, xb - xa + 1, 1, c)
 
-    def thick_line(self, x1, y1, x2, y2, w, color):
-        """A stroked segment with round caps."""
-        if w <= 0:
-            return
-        dx = x2 - x1
-        dy = y2 - y1
-        ln = math.hypot(dx, dy)
-        if ln < 0.01:
-            self.circle(x1, y1, w / 2.0, color)
-            return
-        nx = -dy / ln * w / 2.0
-        ny = dx / ln * w / 2.0
-        self.poly([(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
-                   (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)], color)
-        self.circle(x1, y1, w / 2.0, color)
-        self.circle(x2, y2, w / 2.0, color)
+    def circle(self, cx, cy, r, c):
+        self.disc(cx, cy, r, c)
 
-    def downsample(self):
-        """Box-average the supersampled buffer to final size."""
-        out = bytearray(W * H * 3)
-        pw3 = self.pw * 3
-        for y in range(H):
-            for x in range(W):
-                s0 = s1 = s2 = 0
-                for dy in range(SS):
-                    base = ((y * SS + dy) * self.pw + x * SS) * 3
-                    for dx in range(SS):
-                        o = base + dx * 3
-                        s0 += self.buf[o]
-                        s1 += self.buf[o + 1]
-                        s2 += self.buf[o + 2]
-                n = SS * SS
-                o = (y * W + x) * 3
-                out[o] = (s0 + n // 2) // n
-                out[o + 1] = (s1 + n // 2) // n
-                out[o + 2] = (s2 + n // 2) // n
-        return out
+    def rect(self, x, y, w, h, c):
+        self.fill(x, y, w, h, c)
+
+    def frame(self, x, y, w, h, c, t=1):
+        self.fill(x, y, w, t, c)
+        self.fill(x, y + h - t, w, t, c)
+        self.fill(x, y, t, h, c)
+        self.fill(x + w - t, y, t, h, c)
+
+    def png_bytes(self):
+        raw = bytearray()
+        stride = self.w * 3
+        for yy in range(self.h):
+            raw.append(0)
+            raw += self.px[yy * stride:(yy + 1) * stride]
+        comp = zlib.compress(bytes(raw), 9)
+
+        def chunk(kind, data):
+            out = struct.pack(">I", len(data)) + kind + data
+            return out + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", comp) + chunk(b"IEND", b""))
 
 
-def write_png(path, pixels, w, h):
-    raw = bytearray()
-    stride = w * 3
-    for y in range(h):
-        raw.append(0)
-        raw += pixels[y * stride:(y + 1) * stride]
-    comp = zlib.compress(bytes(raw), 6)
+# ---------------------------------------------------------------- colours
 
-    def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        c += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        return c
+PAPER = _hex("f7f1dd")
+PAPER2 = _hex("efe6cb")
+INK = _hex("17150f")
+NAVY = _hex("14213d")
+NAVY2 = _hex("1f3355")
+RED = _hex("b91c1c")
+RED2 = _hex("dc2626")
+GOLD = _hex("b45309")
+GREY = _hex("5b5648")
+LINE = _hex("8a8271")
 
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-    png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(b"IHDR", ihdr)
-    png += chunk(b"IDAT", comp)
-    png += chunk(b"IEND", b"")
-    with open(path, "wb") as fh:
-        fh.write(png)
-    return len(png)
+# region palette: (chip colour, light tint wash)
+REG = {
+    "EU": (_hex("1d4ed8"), _hex("dbeafe")),
+    "ME": (_hex("b45309"), _hex("fef0c7")),
+    "LA": (_hex("15803d"), _hex("dcfce7")),
+    "NA": (_hex("b91c1c"), _hex("fee2e2")),
+    "EA": (_hex("6d28d9"), _hex("ede9fe")),
+    "AF": (_hex("c2410c"), _hex("ffedd5")),
+    "SEA": (_hex("0f766e"), _hex("ccfbf1")),
+    "OC": (_hex("0e7490"), _hex("cffafe")),
+    "SA": (_hex("be185d"), _hex("fce7f3")),
+    "WO": (_hex("475569"), _hex("e2e8f0")),
+}
+
+# ---------------------------------------------------------------- stroke font
+# Hand-authored single-stroke capitals on a 6-wide by 9-tall grid
+# (baseline y=9, x-height letters run y=3..9, descenders to y=11.5).
+# Each glyph is strokes separated by "|", points "x,y" separated by spaces.
+# Drawn with a wide round stroke, so no stem is ever 1px thin.
+
+_G = {}
+def _g(ch, s):
+    _G[ch] = s
+
+_g("A", "0,9 3,0 6,9|1.2,6 4.8,6")
+_g("B", "0,9 0,0|0,0 4,0 5.5,1.5 4,4.5 0,4.5|0,4.5 4.5,4.5 5.5,6.5 4,9 0,9")
+_g("C", "5.5,2 4,0 1.5,0 0,2 0,7 1.5,9 4,9 5.5,7")
+_g("D", "0,9 0,0|0,0 3.5,0 6,2 6,7 3.5,9 0,9")
+_g("E", "6,0 0,0 0,9 6,9|0,4.5 4.5,4.5")
+_g("F", "0,9 0,0 6,0|0,4.5 4.5,4.5")
+_g("G", "5.5,2 4,0 1.5,0 0,2 0,7 1.5,9 4,9 6,7 6,4.5|3.5,4.5 6,4.5")
+_g("H", "0,0 0,9|6,0 6,9|0,4.5 6,4.5")
+_g("I", "3,0 3,9|1,0 5,0|1,9 5,9")
+_g("J", "5,0 5,7 3.5,9 1.5,9 0.5,7.5")
+_g("K", "0,0 0,9|5.5,0 0,4.5 5.5,9")
+_g("L", "0,0 0,9 6,9")
+_g("M", "0,9 0,0 3,5 6,0 6,9")
+_g("N", "0,9 0,0 6,9 6,0")
+_g("O", "1.5,0 4.5,0 6,2 6,7 4.5,9 1.5,9 0,7 0,2 1.5,0")
+_g("P", "0,9 0,0 4,0 5.5,1.5 5.5,3 4,4.5 0,4.5")
+_g("Q", "1.5,0 4.5,0 6,2 6,7 4.5,9 1.5,9 0,7 0,2 1.5,0|3.5,6.5 6,9")
+_g("R", "0,9 0,0 4,0 5.5,1.5 5.5,3 4,4.5 0,4.5|2.5,4.5 6,9")
+_g("S", "5.5,2 4,0 2,0 0.8,1.5 0.8,3 2.5,4.5 5,4.5 5.8,6 4.5,9 2,9 0.5,7.5")
+_g("T", "0,0 6,0|3,0 3,9")
+_g("U", "0,0 0,7 1.5,9 4.5,9 6,7 6,0")
+_g("V", "0,0 3,9 6,0")
+_g("W", "0,0 1.5,9 3,4.5 4.5,9 6,0")
+_g("X", "0,0 6,9|6,0 0,9")
+_g("Y", "0,0 3,4.5 6,0|3,4.5 3,9")
+_g("Z", "0,0 6,0 0,9 6,9")
+_g("0", "1.5,0 4.5,0 6,2 6,7 4.5,9 1.5,9 0,7 0,2 1.5,0|1.5,2.5 4.5,6.5")
+_g("1", "2,1.5 3.5,0 3.5,9|1.5,9 5.5,9")
+_g("2", "0.5,2 2,0 4,0 5.5,1.5 5.5,3 0,9 6,9")
+_g("3", "0.5,1.5 2,0 4,0 5.5,1.5 5.5,3 3.5,4.5 5.5,6 5.5,7.5 4,9 2,9 0.5,7.5")
+_g("4", "4.5,0 4.5,9|0,6 5.5,6|4.5,0 0.5,6")
+_g("5", "6,0 0,0 0,4 4,4 5.5,5.5 5.5,7.5 4,9 1.5,9 0,7.5")
+_g("6", "5.5,1.5 4,0 2,0 0.5,2 0,5 0,7 1.5,9 4,9 5.5,7.5 5.5,6 4,4.5 2,4.5 0.8,6")
+_g("7", "0,0 6,0 3,9")
+_g("8", "2,0 4,0 5.5,1.5 5.5,3 4,4.5 2,4.5 0.5,3 0.5,1.5 2,0|2,4.5 4,4.5 5.5,6 5.5,7.5 4,9 2,9 0.5,7.5 0.5,6 2,4.5")
+_g("9", "0.5,7.5 2,9 4,9 5.5,7 6,4 6,2 4.5,0 2,0 0.5,1.5 0.5,3 2,4.5 4,4.5 5.2,3")
+_g("a", "1,3.5 3,3 5,4.5 5,7.5 3,9 1,9 0,7.5 0,4.5 1,3.5|5,3 5,9")
+_g("b", "0,0 0,9|0,6 1.5,3.5 3.5,3.5 5,5 5,7.5 3.5,9 1.5,9 0,7")
+_g("c", "5,4.5 3.5,3 1.5,3 0,4.5 0,7.5 1.5,9 3.5,9 5,7.5")
+_g("d", "5,0 5,9|5,6 3.5,3.5 1.5,3.5 0,5 0,7.5 1.5,9 3.5,9 5,7")
+_g("e", "5,6 4.5,3.5 3,3 1,3.5 0,5.5 0,7 1.5,9 3.5,9 5,7.5|0,6 5,6")
+_g("f", "2,3 3.5,1 4.5,1 4.5,2.5 4,3 3,3 3,9|1,5 4.5,5")
+_g("g", "1,3.5 3,3 5,4.5 5,7.5 3,9 1,9 0,7.5 0,4.5 1,3.5|5,3 5,9 4,11.5 2,11.5 1,10.5")
+_g("h", "0,0 0,9|0,6 1.5,3.5 3.5,3.5 5,5 5,9")
+_g("i", "3,3.5 3,9|2.5,1 3.5,1")
+_g("j", "4.5,3.5 4.5,9 3,11 1.5,11 0.8,9.5|4,0.5 5,0.5")
+_g("k", "0,0 0,9|5,3.5 1.5,6 5,9")
+_g("l", "3,0 3,9")
+_g("m", "0,9 0,4 1,3.2 2,3.2 2.5,5.5 3,3.2 4,3.2 5,4 5,9")
+_g("n", "0,9 0,3.5 1.5,3.5 3.5,3.5 5,5 5,9")
+_g("o", "1,3.5 3,3 5,4.5 5,7.5 3,9 1,9 0,7.5 0,4.5 1,3.5")
+_g("p", "0,3.5 0,11|0,6 1.5,3.5 3.5,3.5 5,5 5,7.5 3.5,9 1.5,9 0,7")
+_g("q", "5,3.5 5,11|5,6 3.5,3.5 1.5,3.5 0,5 0,7.5 1.5,9 3.5,9 5,7")
+_g("r", "0,9 0,3.5|0,5.5 1.5,3.5 3,3.5 4,4.5")
+_g("s", "4.5,4 3,3 1.5,3 0.5,4.5 0.5,5.5 2,6.5 4,6.5 5,7.5 4,9 2,9 0.5,8")
+_g("t", "3,0.5 3,9|3,9 2,10.5 3,11 4.5,11 5,9.5|0.5,5 4.5,5")
+_g("u", "0,3.5 0,7.5 1,9 3,9 4.5,8 5,7 5,3.5|5,3.5 5,9")
+_g("v", "0,3.5 2.5,9 5,3.5")
+_g("w", "0,3.5 1.2,9 2.5,5 3.8,9 5,3.5")
+_g("x", "0,3.5 5,9|5,3.5 0,9")
+_g("y", "0,3.5 2.5,8.5 5,3.5|2.5,8.5 2,11 0.5,11")
+_g("z", "0,3.5 5,3.5 0,9 5,9")
+_g(".", "2.5,8.3 3.5,8.3")
+_g(",", "3,8.3 3,9.5 2,11")
+_g(";", "2.5,8.3 3.5,8.3|3,5 3,6.5 2,7.5")
+_g(":", "2.5,3.5 3.5,3.5|2.5,7 3.5,7")
+_g("'", "2.5,0 3.5,1.5")
+_g('"', "1.5,0 2.5,1.5|4,0 5,1.5")
+_g("!", "3,0 3,6.5|2.5,8.3 3.5,8.3")
+_g("?", "1,2 2,0 4,0 5,1.5 5,3 3,4.5 3,6|2.5,8.3 3.5,8.3")
+_g("-", "0,4.5 6,4.5")
+_g("–", "0,4.5 6,4.5")
+_g("—", "0,4.5 6,4.5")
+_g("·", "2.5,4 3.5,4")
+_g("/", "5,0 1,9")
+_g("(", "4,0 2,2 2,7 4,9")
+_g(")", "2,0 4,2 4,7 2,9")
+_g("$", "1,2.5 2,1 4,1 5,2.5 5,4 3,5 1,6 0.5,7.5 2,9 4,9 5,7.5|3,0 3,10")
+_g("%", "5,0 1,9|1,0.5 2.5,0.5 3,2 3,3.5 1.5,3.5 0.5,2|4,5.5 5.5,5.5 6,7 6,8.5 4.5,8.5 3.5,7")
+_g("&", "4.5,0 3,1.5 1.5,3.5 3,5.5 5.5,7.5 5,9 3,9 1,7.5 2,6 5.5,3.5 5.5,1.5")
+_g("+", "3,1.5 3,7.5|0.5,4.5 5.5,4.5")
+_g("=", "0.5,3 5.5,3|0.5,6 5.5,6")
+_g("~", "0,5 1.5,3.5 3,5 4.5,6.5 6,5")
+_g("#", "2,0 1.5,9|4,0 3.5,9|0,3 6,3|0,6 6,6")
+_g("_", "0,9.5 6,9.5")
+_g("[", "4,0 1,0 1,9 4,9")
+_g("]", "2,0 5,0 5,9 2,9")
+_g("×", "1,3 5,7|5,3 1,7")
+_g("’", "2.5,0 3.5,1.5")
+_g("‘", "3.5,0 2.5,1.5")
+_g("“", "2,0 1,1.5|4.5,0 3.5,1.5")
+_g("”", "1.5,0 2.5,1.5|4,0 5,1.5")
+_g("•", "2,3.5 4,3.5 4,5.5 2,5.5 2,3.5")
+_g("€", "5,1 3,0 1,1 0,3 0,6 1,8 3,9 5,8|0,3.5 4.5,3.5|0,6 4.5,6")
+
+_NARROW = set("il1.,:;!'·/ftj()[]’‘\"“”")
+_WIDE = set("MWmw@%")
+_ADV = {}
+for _ch, _s in _G.items():
+    _mx = 0.0
+    for _st in _s.split("|"):
+        for _pt in _st.split():
+            _mx = max(_mx, float(_pt.split(",")[0]))
+    _ADV[_ch] = _mx + 1.5
+_ADV[" "] = 4.0
+for _ch in _NARROW:
+    if _ch in _ADV:
+        _ADV[_ch] = min(_ADV[_ch], 4.7)
+for _ch in _WIDE:
+    _ADV[_ch] = max(_ADV.get(_ch, 6.0), 8.1)
 
 
-# ---------------------------------------------------------------- font
-# Letterforms are authored here as strokes on a 60-wide, 72-tall grid:
-# cap top y=8, x-height top y=24, baseline y=56, descender y=70.
-# A stroke is a polyline with a width class: T thick, t thin, m medium.
-# Arcs are written as A(cx, cy, rx, ry, a0, a1, w) with angles in degrees,
-# 0 = east, increasing clockwise (y grows downwards), and are expanded
-# into polylines. The serif face adds a short foot tick at the top and
-# bottom ends of thick vertical stems; the sans face does not.
-
-def _arc_pts(cx, cy, rx, ry, a0, a1):
-    steps = max(4, int(abs(a1 - a0) / 9.0) + 1)
-    pts = []
-    for i in range(steps + 1):
-        a = math.radians(a0 + (a1 - a0) * i / steps)
-        pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
-    return pts
+def fit_size(s, size, maxw):
+    """Largest size <= `size` at which s fits in maxw (min 7)."""
+    while size > 7 and text_w(s, size) > maxw:
+        size -= 0.5
+    return size
 
 
-def _expand(elements):
+def _glyph_pts(ch):
     out = []
-    for el in elements:
-        if el[0] == "A":
-            _, (cx, cy, rx, ry, a0, a1), w = el
-            out.append((_arc_pts(cx, cy, rx, ry, a0, a1), w))
-        elif el[0] == "L":
-            _, pts, w = el
-            out.append((pts, w))
-        elif el[0] == "D":
-            _, (x, y, r), w = el
-            out.append(([(x, y)], ("dot", r)))
+    for st in _G[ch].split("|"):
+        pts = []
+        for p in st.split():
+            a, b = p.split(",")
+            pts.append((float(a), float(b)))
+        out.append(pts)
     return out
 
 
-def _glyph(adv, elements):
-    return (adv, _expand(elements))
+def text_w(s, size):
+    """Width in px of string s at cap-height `size`."""
+    sc = size / 9.0
+    return sum(_ADV.get(ch, 6.5) for ch in s) * sc
 
 
-# stroke-width classes in grid units, per face
-_SERIF_W = {"T": 8.5, "t": 4.5, "m": 7.0}
-_SANS_W = {"T": 8.0, "t": 7.5, "m": 8.0}
-
-GLYPHS = {}
-_G = GLYPHS
-
-_G["A"] = _glyph(60, [("L", [(8, 56), (30, 8), (52, 56)], "T"),
-                      ("L", [(17, 40), (43, 40)], "t")])
-_G["B"] = _glyph(58, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(8, 8), (30, 8)], "t"),
-                      ("A", (30, 20, 22, 12, -90, 90), "m"),
-                      ("L", [(8, 32), (30, 32)], "t"),
-                      ("A", (30, 44, 24, 12, -90, 90), "m"),
-                      ("L", [(8, 56), (30, 56)], "t")])
-_G["C"] = _glyph(56, [("A", (30, 32, 24, 24, 50, 310), "T")])
-_G["D"] = _glyph(60, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(8, 8), (30, 8)], "t"),
-                      ("A", (30, 32, 24, 24, -90, 90), "T"),
-                      ("L", [(8, 56), (30, 56)], "t")])
-_G["E"] = _glyph(54, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(8, 8), (48, 8)], "t"),
-                      ("L", [(8, 32), (40, 32)], "t"),
-                      ("L", [(8, 56), (48, 56)], "t")])
-_G["F"] = _glyph(52, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(8, 8), (48, 8)], "t"),
-                      ("L", [(8, 32), (40, 32)], "t")])
-_G["G"] = _glyph(58, [("A", (30, 32, 24, 24, 45, 315), "T"),
-                      ("L", [(30, 32), (52, 32)], "t"),
-                      ("L", [(52, 32), (52, 48)], "m")])
-_G["H"] = _glyph(60, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(52, 8), (52, 56)], "T"),
-                      ("L", [(8, 32), (52, 32)], "t")])
-_G["I"] = _glyph(30, [("L", [(15, 8), (15, 56)], "T"),
-                      ("L", [(6, 8), (24, 8)], "t"),
-                      ("L", [(6, 56), (24, 56)], "t")])
-_G["J"] = _glyph(50, [("L", [(36, 8), (36, 48)], "T"),
-                      ("A", (22, 44, 14, 12, 0, 180), "T")])
-_G["K"] = _glyph(58, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(50, 8), (10, 32)], "T"),
-                      ("L", [(16, 26), (50, 56)], "T")])
-_G["L"] = _glyph(52, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(8, 56), (48, 56)], "t")])
-_G["M"] = _glyph(66, [("L", [(6, 8), (6, 56)], "T"),
-                      ("L", [(6, 8), (33, 40)], "T"),
-                      ("L", [(33, 40), (60, 8)], "T"),
-                      ("L", [(60, 8), (60, 56)], "T")])
-_G["N"] = _glyph(60, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(8, 8), (52, 56)], "T"),
-                      ("L", [(52, 8), (52, 56)], "T")])
-_G["O"] = _glyph(60, [("A", (30, 32, 24, 24, 0, 360), "T")])
-_G["P"] = _glyph(56, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(8, 8), (30, 8)], "t"),
-                      ("A", (30, 20, 22, 12, -90, 90), "T"),
-                      ("L", [(8, 32), (30, 32)], "t")])
-_G["Q"] = _glyph(60, [("A", (30, 32, 24, 24, 0, 360), "T"),
-                      ("L", [(40, 44), (54, 58)], "T")])
-_G["R"] = _glyph(58, [("L", [(8, 8), (8, 56)], "T"),
-                      ("L", [(8, 8), (30, 8)], "t"),
-                      ("A", (30, 20, 22, 12, -90, 90), "T"),
-                      ("L", [(8, 32), (30, 32)], "t"),
-                      ("L", [(28, 32), (52, 56)], "T")])
-_G["S"] = _glyph(56, [("L", [(44, 10), (30, 8), (16, 14), (12, 22),
-                          (18, 30), (34, 34), (46, 40), (48, 48),
-                          (40, 54), (26, 56), (14, 52)], "T")])
-_G["T"] = _glyph(56, [("L", [(6, 8), (50, 8)], "t"),
-                      ("L", [(28, 8), (28, 56)], "T")])
-_G["U"] = _glyph(58, [("L", [(8, 8), (8, 44)], "T"),
-                      ("A", (30, 44, 22, 12, 0, 180), "T"),
-                      ("L", [(52, 8), (52, 44)], "T")])
-_G["V"] = _glyph(56, [("L", [(6, 8), (28, 56)], "T"),
-                      ("L", [(28, 56), (50, 8)], "T")])
-_G["W"] = _glyph(78, [("L", [(4, 8), (14, 56)], "T"),
-                      ("L", [(14, 56), (26, 20)], "T"),
-                      ("L", [(26, 20), (38, 56)], "T"),
-                      ("L", [(38, 56), (52, 20)], "T"),
-                      ("L", [(52, 20), (62, 56)], "T"),
-                      ("L", [(62, 56), (74, 8)], "T")])
-_G["X"] = _glyph(56, [("L", [(8, 8), (52, 56)], "T"),
-                      ("L", [(52, 8), (8, 56)], "T")])
-_G["Y"] = _glyph(56, [("L", [(6, 8), (28, 34)], "T"),
-                      ("L", [(50, 8), (28, 34)], "T"),
-                      ("L", [(28, 34), (28, 56)], "T")])
-_G["Z"] = _glyph(54, [("L", [(8, 8), (48, 8)], "t"),
-                      ("L", [(48, 8), (8, 56)], "T"),
-                      ("L", [(8, 56), (48, 56)], "t")])
-
-_G["0"] = _glyph(54, [("A", (27, 32, 20, 24, 0, 360), "T")])
-_G["1"] = _glyph(52, [("L", [(34, 12), (34, 56)], "T"),
-                      ("L", [(20, 22), (34, 12)], "t"),
-                      ("L", [(14, 56), (44, 56)], "t")])
-_G["2"] = _glyph(54, [("A", (28, 20, 20, 13, 200, 400), "T"),
-                      ("L", [(46, 28), (12, 56)], "T"),
-                      ("L", [(12, 56), (46, 56)], "t")])
-_G["3"] = _glyph(54, [("L", [(14, 8), (32, 8)], "t"),
-                      ("A", (30, 20, 19, 12, 300, 480), "T"),
-                      ("A", (30, 44, 21, 12, 300, 480), "T"),
-                      ("L", [(14, 56), (34, 56)], "t")])
-_G["4"] = _glyph(54, [("L", [(38, 8), (14, 40)], "T"),
-                      ("L", [(10, 40), (44, 40)], "t"),
-                      ("L", [(38, 8), (38, 56)], "T")])
-_G["5"] = _glyph(54, [("L", [(12, 8), (44, 8)], "t"),
-                      ("L", [(12, 8), (12, 32)], "T"),
-                      ("L", [(12, 32), (30, 32)], "t"),
-                      ("A", (30, 44, 20, 12, 270, 450), "T")])
-_G["6"] = _glyph(54, [("L", [(42, 12), (26, 34)], "T"),
-                      ("A", (28, 42, 18, 14, 0, 360), "T")])
-_G["7"] = _glyph(52, [("L", [(10, 8), (48, 8)], "t"),
-                      ("L", [(48, 8), (20, 56)], "T")])
-_G["8"] = _glyph(54, [("A", (27, 20, 17, 12, 0, 360), "T"),
-                      ("A", (27, 44, 20, 12, 0, 360), "T")])
-_G["9"] = _glyph(54, [("A", (27, 22, 18, 14, 0, 360), "T"),
-                      ("L", [(45, 12), (29, 56)], "T")])
-
-_G["a"] = _glyph(52, [("A", (24, 40, 17, 15, 0, 360), "m"),
-                      ("L", [(42, 24), (42, 56)], "T"),
-                      ("L", [(24, 24), (42, 24)], "t")])
-_G["b"] = _glyph(52, [("L", [(10, 8), (10, 56)], "T"),
-                      ("A", (28, 40, 17, 15, 0, 360), "m")])
-_G["c"] = _glyph(50, [("A", (28, 40, 18, 16, 55, 305), "m")])
-_G["d"] = _glyph(52, [("A", (24, 40, 17, 15, 0, 360), "m"),
-                      ("L", [(42, 8), (42, 56)], "T")])
-_G["e"] = _glyph(52, [("A", (28, 42, 18, 14, 30, 330), "m"),
-                      ("L", [(10, 40), (46, 40)], "t")])
-_G["f"] = _glyph(38, [("L", [(28, 56), (28, 16)], "T"),
-                      ("A", (28, 16, 10, 8, 180, 360), "m"),
-                      ("L", [(14, 32), (40, 32)], "t")])
-_G["g"] = _glyph(52, [("A", (26, 40, 17, 15, 0, 360), "m"),
-                      ("L", [(44, 24), (44, 56)], "T"),
-                      ("A", (30, 56, 14, 12, 0, 180), "m")])
-_G["h"] = _glyph(52, [("L", [(10, 8), (10, 56)], "T"),
-                      ("A", (28, 40, 18, 16, 180, 360), "m"),
-                      ("L", [(46, 40), (46, 56)], "T")])
-_G["i"] = _glyph(28, [("L", [(20, 28), (20, 56)], "T"),
-                      ("D", (20, 16, 4), "m")])
-_G["j"] = _glyph(40, [("L", [(34, 28), (34, 62)], "T"),
-                      ("A", (24, 58, 10, 8, 0, 180), "m"),
-                      ("D", (34, 16, 4), "m")])
-_G["k"] = _glyph(50, [("L", [(10, 8), (10, 56)], "T"),
-                      ("L", [(44, 26), (14, 40)], "T"),
-                      ("L", [(20, 36), (44, 56)], "T")])
-_G["l"] = _glyph(28, [("L", [(20, 8), (20, 56)], "T")])
-_G["m"] = _glyph(64, [("L", [(8, 24), (8, 56)], "T"),
-                      ("A", (20, 40, 12, 16, 180, 360), "m"),
-                      ("L", [(32, 40), (32, 56)], "T"),
-                      ("A", (44, 40, 12, 16, 180, 360), "m"),
-                      ("L", [(56, 40), (56, 56)], "T")])
-_G["n"] = _glyph(52, [("L", [(8, 24), (8, 56)], "T"),
-                      ("A", (26, 40, 18, 16, 180, 360), "m"),
-                      ("L", [(44, 40), (44, 56)], "T")])
-_G["o"] = _glyph(52, [("A", (26, 40, 18, 16, 0, 360), "m")])
-_G["p"] = _glyph(52, [("L", [(10, 24), (10, 70)], "T"),
-                      ("A", (28, 40, 17, 15, 0, 360), "m")])
-_G["q"] = _glyph(52, [("A", (24, 40, 17, 15, 0, 360), "m"),
-                      ("L", [(42, 24), (42, 70)], "T")])
-_G["r"] = _glyph(40, [("L", [(10, 24), (10, 56)], "T"),
-                      ("A", (26, 38, 15, 13, 180, 330), "m"),
-                      ("L", [(40, 30), (40, 48)], "m")])
-_G["s"] = _glyph(50, [("L", [(40, 26), (28, 24), (16, 30), (14, 38),
-                          (20, 44), (32, 46), (42, 50), (40, 54),
-                          (30, 56), (18, 54)], "m")])
-_G["t"] = _glyph(40, [("L", [(24, 14), (24, 56)], "T"),
-                      ("L", [(12, 30), (38, 30)], "t"),
-                      ("L", [(24, 56), (34, 56)], "t")])
-_G["u"] = _glyph(52, [("L", [(10, 24), (10, 48)], "T"),
-                      ("A", (26, 48, 16, 10, 0, 180), "m"),
-                      ("L", [(42, 24), (42, 56)], "T")])
-_G["v"] = _glyph(50, [("L", [(8, 24), (25, 56)], "T"),
-                      ("L", [(25, 56), (42, 24)], "T")])
-_G["w"] = _glyph(66, [("L", [(6, 24), (16, 56)], "T"),
-                      ("L", [(16, 56), (26, 24)], "T"),
-                      ("L", [(26, 24), (36, 56)], "T"),
-                      ("L", [(36, 56), (46, 24)], "T"),
-                      ("L", [(46, 24), (56, 56)], "T"),
-                      ("L", [(56, 56), (62, 24)], "T")])
-_G["x"] = _glyph(50, [("L", [(8, 24), (44, 56)], "T"),
-                      ("L", [(44, 24), (8, 56)], "T")])
-_G["y"] = _glyph(50, [("L", [(8, 24), (24, 52)], "T"),
-                      ("L", [(42, 24), (24, 52)], "T"),
-                      ("L", [(24, 52), (14, 70)], "T")])
-_G["z"] = _glyph(50, [("L", [(10, 24), (44, 24)], "t"),
-                      ("L", [(44, 24), (10, 56)], "T"),
-                      ("L", [(10, 56), (44, 56)], "t")])
-
-_G[" "] = _glyph(20, [])
-_G["."] = _glyph(24, [("D", (20, 52, 4), "m")])
-_G[","] = _glyph(24, [("D", (20, 52, 4), "m"),
-                      ("L", [(20, 56), (14, 64)], "m")])
-_G[":"] = _glyph(24, [("D", (20, 28, 4), "m"), ("D", (20, 50, 4), "m")])
-_G[";"] = _glyph(24, [("D", (20, 28, 4), "m"), ("D", (20, 50, 4), "m"),
-                      ("L", [(20, 54), (14, 62)], "m")])
-_G["'"] = _glyph(22, [("L", [(22, 10), (16, 24)], "m")])
-_G["-"] = _glyph(52, [("L", [(8, 38), (44, 38)], "m")])
-_G["\u2013"] = _glyph(54, [("L", [(6, 38), (48, 38)], "m")])
-_G["\u2014"] = _glyph(60, [("L", [(4, 38), (56, 38)], "m")])
-_G["\u00b7"] = _glyph(26, [("D", (13, 38, 4), "m")])
-_G["\u2022"] = _glyph(28, [("D", (14, 36, 5), "m")])
-_G["/"] = _glyph(40, [("L", [(38, 8), (14, 56)], "m")])
-_G["("] = _glyph(30, [("A", (28, 32, 14, 24, 100, 260), "m")])
-_G[")"] = _glyph(30, [("A", (2, 32, 14, 24, 280, 440), "m")])
-_G["%"] = _glyph(64, [("D", (16, 18, 7), "m"), ("D", (40, 46, 7), "m"),
-                      ("L", [(46, 10), (10, 54)], "m")])
-_G["$"] = _glyph(56, [("L", [(44, 10), (30, 8), (16, 14), (12, 22),
-                          (18, 30), (34, 34), (46, 40), (48, 48),
-                          (40, 54), (26, 56), (14, 52)], "T"),
-                      ("L", [(28, 4), (28, 60)], "m")])
-_G["!"] = _glyph(26, [("L", [(20, 8), (20, 44)], "T"),
-                      ("D", (20, 52, 4), "m")])
-_G["?"] = _glyph(52, [("A", (26, 20, 16, 12, 180, 360), "m"),
-                      ("L", [(40, 28), (28, 40)], "m"),
-                      ("L", [(28, 40), (28, 48)], "m"),
-                      ("D", (28, 54, 4), "m")])
-_G["+"] = _glyph(52, [("L", [(26, 14), (26, 50)], "m"),
-                      ("L", [(8, 32), (44, 32)], "m")])
-_G["="] = _glyph(52, [("L", [(8, 26), (44, 26)], "m"),
-                      ("L", [(8, 44), (44, 44)], "m")])
-_G["~"] = _glyph(52, [("A", (18, 38, 10, 7, 180, 360), "m"),
-                      ("A", (36, 38, 10, 7, 0, 180), "m")])
-_G["\u00b0"] = _glyph(26, [("A", (13, 14, 6, 6, 0, 360), "m")])
-_G['"'] = _glyph(34, [("L", [(16, 8), (12, 20)], "m"),
-                      ("L", [(30, 8), (26, 20)], "m")])
-_G["["] = _glyph(30, [("L", [(26, 8), (10, 8)], "t"),
-                      ("L", [(10, 8), (10, 56)], "T"),
-                      ("L", [(10, 56), (26, 56)], "t")])
-_G["]"] = _glyph(30, [("L", [(4, 8), (20, 8)], "t"),
-                      ("L", [(20, 8), (20, 56)], "T"),
-                      ("L", [(20, 56), (4, 56)], "t")])
-_G["\u00e9"] = _glyph(52, [("A", (28, 42, 18, 14, 30, 330), "m"),
-                           ("L", [(10, 40), (46, 40)], "t"),
-                           ("L", [(34, 4), (42, 12)], "m")])
-
-EM = 72.0
-BASELINE = 56.0
-
-
-def text_width(s, size, face):
-    sc = size / EM
-    total = 0.0
+def draw_text(cv, x, y, s, size, color, bold=False):
+    """Draw s with its cap top at y. Returns width drawn."""
+    sc = size / 9.0
+    wd = max(1.4, size * (0.16 if bold else 0.13))
+    cx = float(x)
     for ch in s:
-        if ch not in GLYPHS:
-            raise ValueError("no glyph for %r" % ch)
-        total += GLYPHS[ch][0] * sc
-    return total
-
-
-def _draw_glyph(cv, ch, x, ytop, size, face, color, slant):
-    adv, strokes = GLYPHS[ch]
-    sc = size / EM
-    widths = _SERIF_W if face == "serif" else _SANS_W
-    base_y = ytop + BASELINE * sc
-    for pts, w in strokes:
-        if w[0] == "dot":
-            r = w[1]
-            cx = x + pts[0][0] * sc
-            cy = ytop + pts[0][1] * sc
-            if slant:
-                cx += slant * (base_y - cy)
-            cv.circle(cx, cy, max(0.6, r * sc), color)
+        if ch == " ":
+            cx += _ADV[" "] * sc
             continue
-        wp = widths[w] * sc
-        if size < 13:
-            wp = max(wp, 0.95)
-        tp = []
-        for (gx, gy) in pts:
-            px = x + gx * sc
-            py = ytop + gy * sc
-            if slant:
-                px += slant * (base_y - py)
-            tp.append((px, py))
-        for i in range(len(tp) - 1):
-            cv.thick_line(tp[i][0], tp[i][1], tp[i + 1][0], tp[i + 1][1],
-                          wp, color)
-        if face == "serif" and w == "T":
-            # foot tick only where a thick stroke meets the cap line or
-            # the baseline with a near-vertical segment (a real stem)
-            ends = []
-            if len(tp) >= 2:
-                ends.append((tp[0], tp[1]))
-                ends.append((tp[-1], tp[-2]))
-            for (px, py), (qx, qy) in ends:
-                gx = (px - x) / sc
-                gy = (py - ytop) / sc
-                if abs(gy - 8.0) < 1.5 or abs(gy - 56.0) < 1.5:
-                    if abs(px - qx) < 0.3 * abs(py - qy):
-                        cv.thick_line(px - 6.0 * sc, py, px + 6.0 * sc, py,
-                                      max(0.7, wp * 0.5), color)
-
-
-def draw_text(cv, x, ytop, s, size, face, color, slant=0.0):
-    """Draw one line; ytop is the top of the em box. Returns width used."""
-    sc = size / EM
-    cx = x
-    for ch in s:
-        if ch not in GLYPHS:
-            raise ValueError("no glyph for %r" % ch)
-        if ch != " ":
-            _draw_glyph(cv, ch, cx, ytop, size, face, color, slant)
-        cx += GLYPHS[ch][0] * sc
+        if ch not in _G:
+            cx += 6.5 * sc
+            continue
+        for pts in _glyph_pts(ch):
+            for i in range(len(pts) - 1):
+                ax, ay = pts[i]
+                bx, by = pts[i + 1]
+                cv.line(cx + ax * sc, y + ay * sc, cx + bx * sc,
+                       y + by * sc, color, wd)
+        cx += _ADV[ch] * sc
     return cx - x
 
 
-def draw_text_right(cv, xright, ytop, s, size, face, color, slant=0.0):
-    w = text_width(s, size, face)
-    return draw_text(cv, xright - w, ytop, s, size, face, color, slant)
+def draw_text_c(cv, cx, y, s, size, color, bold=False):
+    draw_text(cv, cx - text_w(s, size) / 2, y, s, size, color, bold)
 
 
-def draw_text_center(cv, xcenter, ytop, s, size, face, color, slant=0.0):
-    w = text_width(s, size, face)
-    return draw_text(cv, xcenter - w / 2.0, ytop, s, size, face, color, slant)
-
-
-def wrap_text(s, size, face, width):
-    """Greedy word wrap; raises if a single word cannot fit."""
+def wrap(s, size, maxw):
+    """Word-wrap into lines no wider than maxw. Returns list of lines."""
     words = s.split(" ")
-    lines = []
-    cur = ""
-    for wd in words:
-        trial = wd if not cur else cur + " " + wd
-        if text_width(trial, size, face) <= width:
+    lines, cur = [], ""
+    for w in words:
+        trial = (cur + " " + w) if cur else w
+        if text_w(trial, size) <= maxw or not cur:
             cur = trial
-        elif not cur:
-            raise ValueError("word too wide for box: %r" % wd)
         else:
             lines.append(cur)
-            cur = wd
-            if text_width(cur, size, face) > width:
-                raise ValueError("word too wide for box: %r" % wd)
+            cur = w
     if cur:
         lines.append(cur)
     return lines
 
 
-def draw_wrapped(cv, x, ytop, s, size, face, color, width, leading,
-                 max_lines=None, slant=0.0):
-    lines = wrap_text(s, size, face, width)
-    if max_lines is not None and len(lines) > max_lines:
-        raise ValueError("text needs %d lines, max %d: %r"
-                         % (len(lines), max_lines, s))
-    y = ytop
+def draw_para(cv, x, y, s, size, color, maxw, lh=None, bold=False, maxlines=None):
+    """Wrapped paragraph; returns y just below the last line."""
+    lh = lh or round(size * 1.28)
+    lines = wrap(s, size, maxw)
+    if maxlines:
+        lines = lines[:maxlines]
     for ln in lines:
-        draw_text(cv, x, y, ln, size, face, color, slant)
-        y += leading
+        draw_text(cv, x, y, ln, size, color, bold)
+        y += lh
     return y
 
+# ---------------------------------------------------------------- depth helpers
+# Every scene is built from the same depth kit: a gradient sky (deep above,
+# pale at the horizon), a gradient ground, a soft offset cast shadow under
+# each solid thing, two-face boxes (bright front, darker side, lit top),
+# highlight strokes on roof tops and water, and layered background /
+# midground / foreground where the background is paler and bluer.
 
-# ---------------------------------------------------------------- scenes
-# Each scene draws inside a rectangle (x, y, w, h) using a local grid
-# u in 0..100, v in 0..60, so the same scene works at hero and panel size.
-
-class Scene:
-    def __init__(self, cv, x, y, w, h):
-        self.cv = cv
-        self.x = x
-        self.y = y
-        self.w = w
-        self.h = h
-
-    def X(self, u):
-        return self.x + u / 100.0 * self.w
-
-    def Y(self, v):
-        return self.y + v / 60.0 * self.h
-
-    def W(self, u):
-        return u / 100.0 * self.w
-
-    def rect(self, u, v, wu, hv, color):
-        self.cv.rect(self.X(u), self.Y(v), self.W(wu), hv / 60.0 * self.h,
-                     color)
-
-    def grad(self, u, v, wu, hv, top, bot):
-        self.cv.vgrad(self.X(u), self.Y(v), self.W(wu), hv / 60.0 * self.h,
-                      top, bot)
-
-    def poly(self, pts, color):
-        self.cv.poly([(self.X(u), self.Y(v)) for (u, v) in pts], color)
-
-    def circle(self, u, v, r, color):
-        self.cv.circle(self.X(u), self.Y(v), r / 100.0 * self.w, color)
-
-    def line(self, u1, v1, u2, v2, w, color):
-        self.cv.thick_line(self.X(u1), self.Y(v1), self.X(u2), self.Y(v2),
-                           w / 100.0 * self.w, color)
-
-    def building(self, u, v, wu, hv, color, win, lit=False):
-        self.rect(u, v, wu, hv, color)
-        cols = max(1, int(wu // 9))
-        rows = max(1, int(hv // 9))
-        for ci in range(cols):
-            for ri in range(rows):
-                wx = u + 2 + ci * (wu - 4) / cols
-                wy = v + 2 + ri * (hv - 4) / rows
-                wc = win
-                if lit and (ci * 7 + ri * 3) % 4 == 0:
-                    wc = _rgb("ffd76a")
-                self.rect(wx, wy, (wu - 4) / cols * 0.45,
-                          (hv - 4) / rows * 0.5, wc)
-
-    def person(self, u, v, s, shirt, skin=_rgb("c98d64")):
-        self.circle(u, v - 2.2 * s, 1.6 * s, skin)
-        self.poly([(u - 1.8 * s, v + 5 * s), (u + 1.8 * s, v + 5 * s),
-                   (u + 1.2 * s, v), (u - 1.2 * s, v)], shirt)
-        self.line(u - 0.8 * s, v + 5 * s, u - 1.2 * s, v + 9 * s, 0.9 * s,
-                  _rgb("2e2a24"))
-        self.line(u + 0.8 * s, v + 5 * s, u + 1.2 * s, v + 9 * s, 0.9 * s,
-                  _rgb("2e2a24"))
-
-    def tree(self, u, v, s, leaf=_rgb("3d7a3a")):
-        self.rect(u - 0.5 * s, v, 1.0 * s, 3.5 * s, _rgb("6b4a2a"))
-        self.circle(u, v - 2.5 * s, 3.2 * s, leaf)
-        self.circle(u - 2 * s, v - 0.8 * s, 2.2 * s, leaf)
-        self.circle(u + 2 * s, v - 0.8 * s, 2.2 * s, leaf)
-
-    def burst(self, u, v, r, core=_rgb("ffd23e")):
-        pts = []
-        for i in range(16):
-            ang = math.pi * i / 8.0
-            rr = r if i % 2 == 0 else r * 0.45
-            pts.append((u + rr * math.cos(ang), v + rr * math.sin(ang) * 0.6))
-        self.poly(pts, _rgb("f07b1d"))
-        self.circle(u, v, r * 0.5, core)
-        self.circle(u, v, r * 0.25, _rgb("fff3b0"))
-
-    def smoke(self, u, v, r):
-        for (du, dv, rr, c) in ((-1.6, -1.0, 0.9, _rgb("8a8a86")),
-                                (0.0, -2.0, 1.1, _rgb("a5a5a0")),
-                                (1.6, -1.2, 0.9, _rgb("8a8a86")),
-                                (0.2, -3.4, 0.8, _rgb("c2c2bd"))):
-            self.circle(u + du * r, v + dv * r, rr * r, c)
+def sky(cv, x, y, w, h, top, hor):
+    cv.vgrad(x, y, w, h, top, hor)
 
 
-SKY = _rgb("a8c8e0")
-SKY2 = _rgb("d8e6ef")
-NIGHT = _rgb("141c33")
-NIGHT2 = _rgb("232c4d")
-SAND = _rgb("cbb489")
-GRASS = _rgb("7fae62")
-GRASS2 = _rgb("5d8f47")
-SEA = _rgb("5b9bc4")
-SEA2 = _rgb("3f7ea8")
+def ground(cv, x, y, w, h, near, far):
+    cv.vgrad(x, y, w, h, far, near)
 
 
-def scene_kunar(sc):
-    sc.grad(0, 0, 100, 60, _rgb("bcd6ea"), _rgb("e8dfc8"))
-    sc.poly([(0, 34), (18, 14), (34, 34), (52, 20), (70, 34), (100, 26),
-             (100, 60), (0, 60)], _rgb("8fa3b8"))
-    sc.poly([(0, 40), (100, 38), (100, 60), (0, 60)], _rgb("c9b184"))
-    sc.rect(14, 26, 34, 14, _rgb("f2e6c4"))
-    sc.poly([(12, 26), (48, 26), (40, 18), (20, 18)], _rgb("a83c2a"))
-    for wx in (18, 26, 34, 42):
-        sc.rect(wx, 30, 4, 5, _rgb("7a9ab0"))
-    sc.rect(56, 30, 16, 10, _rgb("5c5348"))
-    sc.poly([(56, 30), (72, 30), (66, 24), (60, 24)], _rgb("3d362e"))
-    sc.burst(80, 28, 7)
-    sc.smoke(80, 24, 3.2)
-    sc.person(24, 46, 1.0, _rgb("3b6ea5"))
-    sc.person(32, 47, 1.0, _rgb("b3543f"))
-    sc.tree(6, 40, 1.0)
+def shadow(cv, cx, gy, rx, c):
+    """Soft offset cast shadow: a small dark ellipse squashed on the ground."""
+    cv.ellipse(cx + 3, gy, max(3, int(rx * 0.55)), max(2, int(rx * 0.55) // 5),
+               _shade(c, 1.3))
 
 
-def scene_magway(sc):
-    sc.grad(0, 0, 100, 60, _rgb("bcd6ea"), _rgb("e6e2c2"))
-    sc.poly([(0, 30), (100, 28), (100, 60), (0, 60)], GRASS)
-    sc.poly([(0, 44), (100, 42), (100, 60), (0, 60)], GRASS2)
-    sc.rect(10, 30, 22, 12, _rgb("f2e6c4"))
-    sc.poly([(9, 30), (33, 30), (28, 24), (14, 24)], _rgb("8a6d3b"))
-    sc.rect(58, 26, 26, 16, _rgb("e8d9a8"))
-    sc.poly([(56, 26), (86, 26), (80, 18), (62, 18)], _rgb("c9973f"))
-    sc.poly([(60, 18), (82, 18), (76, 11), (66, 11)], _rgb("c9973f"))
-    sc.rect(70, 4, 3, 7, _rgb("8a6d3b"))
-    sc.line(40, 10, 62, 14, 2.2, _rgb("3a3a3a"))
-    sc.poly([(48, 11), (55, 21), (51, 21), (46, 12)], _rgb("3a3a3a"))
-    sc.poly([(40, 10), (44, 3), (47, 10)], _rgb("3a3a3a"))
-    sc.poly([(56, 12), (62, 14), (60, 17), (55, 14)], _rgb("3a3a3a"))
-    sc.burst(42, 34, 6)
-    sc.smoke(42, 30, 2.8)
-    sc.person(24, 50, 1.0, _rgb("7a4a8a"))
-    sc.person(90, 50, 1.0, _rgb("3b6ea5"))
+def box2(cv, x, y, w, h, front, side, top, d=7, hi=None):
+    """A building with two faces: bright front, darker side, lit top."""
+    d = min(d, max(3, w // 4))
+    cv.poly([(x + w, y), (x + w + d, y - d), (x + w + d, y + h - d),
+             (x + w, y + h)], side)
+    cv.poly([(x, y), (x + d, y - d), (x + w + d, y - d), (x + w, y)], top)
+    cv.rect(x, y, w, h, front)
+    if hi:
+        cv.line(x, y, x + w, y, hi, 2)
+        cv.line(x, y, x + d, y - d, hi, 1)
 
 
-def scene_kyiv(sc):
-    sc.grad(0, 0, 100, 60, NIGHT, NIGHT2)
-    for (sx, sy) in ((8, 8), (22, 5), (38, 9), (55, 6), (70, 10), (86, 5),
-                     (92, 14), (12, 16), (64, 16)):
-        sc.circle(sx, sy, 0.7, _rgb("ffe9a8"))
-    sc.circle(84, 10, 4.5, _rgb("f2ead6"))
-    sc.building(2, 34, 12, 26, _rgb("1c2440"), _rgb("2c3a5e"), lit=True)
-    sc.building(16, 28, 10, 32, _rgb("232c4d"), _rgb("2c3a5e"), lit=True)
-    sc.building(28, 38, 14, 22, _rgb("1c2440"), _rgb("2c3a5e"), lit=True)
-    sc.building(44, 30, 10, 30, _rgb("232c4d"), _rgb("2c3a5e"), lit=True)
-    sc.building(56, 36, 12, 24, _rgb("1c2440"), _rgb("2c3a5e"), lit=True)
-    sc.building(70, 32, 11, 28, _rgb("232c4d"), _rgb("2c3a5e"), lit=True)
-    sc.building(83, 38, 15, 22, _rgb("1c2440"), _rgb("2c3a5e"), lit=True)
-    sc.line(6, 12, 46, 34, 0.7, _rgb("ffd76a"))
-    sc.line(46, 34, 74, 16, 0.7, _rgb("ffd76a"))
-    sc.line(74, 16, 96, 30, 0.7, _rgb("ffd76a"))
-    sc.poly([(44, 31), (48, 34), (44, 37), (40, 34)], _rgb("e8e8e8"))
-    sc.poly([(72, 13), (76, 16), (72, 19), (68, 16)], _rgb("e8e8e8"))
-    sc.burst(58, 40, 6)
+def roof(cv, x, y, w, c, d=7):
+    cv.poly([(x - 3, y), (x + w // 2, y - 9), (x + w + 3, y)], c)
+    cv.line(x - 3, y, x + w // 2, y - 9, _shade(c, 1.35), 2)
 
 
-def scene_taipei(sc):
-    sc.grad(0, 0, 100, 60, _rgb("bcd6ea"), _rgb("e8e2c8"))
-    sc.building(2, 40, 12, 20, _rgb("8fa3b8"), _rgb("6b8296"))
-    sc.building(16, 46, 12, 14, _rgb("7a94a8"), _rgb("5d7488"))
-    for i in range(6):
-        wu = 16 - i * 1.6
-        sc.rect(40 - wu / 2, 10 + i * 7, wu, 6, _rgb("2f5d8a"))
-        sc.rect(40 - wu / 2 - 1.5, 10 + i * 7 + 5.4, wu + 3, 1.2,
-                _rgb("7fb2d9"))
-    sc.rect(36, 52, 8, 8, _rgb("2f5d8a"))
-    sc.building(62, 42, 12, 18, _rgb("8fa3b8"), _rgb("6b8296"))
-    sc.building(76, 36, 12, 24, _rgb("7a94a8"), _rgb("5d7488"))
-    sc.building(90, 46, 9, 14, _rgb("8fa3b8"), _rgb("6b8296"))
-    sc.poly([(0, 60), (100, 60), (100, 54), (0, 54)], _rgb("9a9a92"))
-    sc.rect(24, 44, 16, 10, _rgb("f2f2ea"))
-    sc.rect(24, 44, 16, 2.5, _rgb("b3271e"))
-    sc.line(27, 52, 31, 48, 1.2, _rgb("b3271e"))
-    sc.line(31, 48, 37, 54, 1.2, _rgb("b3271e"))
+def windows(cv, x, y, w, h, cols, rows, c):
+    cw, ch = w // (cols + 1), h // (rows + 1)
+    for r in range(rows):
+        for cc in range(cols):
+            cv.rect(x + cw * (cc + 1) - 2, y + ch * (r + 1) - 2, 4, 5, c)
 
 
-def scene_melbourne(sc):
-    sc.grad(0, 0, 100, 60, _rgb("bcd6ea"), _rgb("e8e2c8"))
-    sc.building(70, 38, 12, 22, _rgb("8fa3b8"), _rgb("6b8296"))
-    sc.building(84, 32, 12, 28, _rgb("7a94a8"), _rgb("5d7488"))
-    sc.rect(6, 30, 52, 24, _rgb("e8dcc0"))
-    sc.poly([(6, 30), (58, 30), (50, 20), (14, 20)], _rgb("c9b184"))
-    sc.circle(32, 19, 5.5, _rgb("8a6d3b"))
-    sc.rect(26, 22, 12, 2, _rgb("8a6d3b"))
-    for cx in (12, 21, 30, 39, 48):
-        sc.rect(cx, 34, 3, 16, _rgb("f7f1e3"))
-    sc.rect(28, 50, 8, 4, _rgb("8a1f1a"))
-    sc.poly([(0, 60), (100, 60), (100, 54), (0, 54)], GRASS2)
-    sc.rect(62, 44, 14, 10, _rgb("f2f2ea"))
-    sc.line(65, 51, 68, 48, 1.2, _rgb("b3271e"))
-    sc.line(68, 48, 73, 53, 1.2, _rgb("b3271e"))
+def person(cv, x, gy, h, shirt, pants, skin=_hex("c98d64")):
+    """A figure with volume: head, torso with a side shade, legs."""
+    hw = max(2, h // 9)
+    cv.ellipse(x + 3, gy, hw + 4, 2, _shade(pants, 0.55))
+    cv.disc(x, gy - h + hw, hw, skin)
+    cv.rect(x - hw, gy - h + 2 * hw, 2 * hw, h // 2, shirt)
+    cv.rect(x + hw - 1, gy - h + 2 * hw, 2, h // 2, _shade(shirt, 0.7))
+    cv.rect(x - hw, gy - h // 2, hw - 1, h // 2, pants)
+    cv.rect(x + 1, gy - h // 2, hw - 1, h // 2, _shade(pants, 0.85))
 
 
-def scene_gaza(sc):
-    sc.grad(0, 0, 100, 60, _rgb("d8c9a8"), _rgb("e8dcc0"))
-    sc.building(2, 36, 12, 24, _rgb("b8a888"), _rgb("8a7a5e"))
-    sc.rect(18, 30, 34, 24, _rgb("f2f2ea"))
-    sc.rect(18, 30, 34, 4, _rgb("c9c9c0"))
-    sc.rect(30, 38, 10, 8, _rgb("b3271e"))
-    sc.rect(33, 35, 4, 14, _rgb("b3271e"))
-    sc.rect(56, 34, 16, 20, _rgb("c9b184"))
-    sc.rect(74, 40, 14, 14, _rgb("b8a888"))
-    sc.poly([(0, 60), (100, 60), (100, 54), (0, 54)], _rgb("9a8a72"))
-    sc.rect(60, 48, 26, 6, _rgb("f2f2ea"))
-    sc.rect(60, 48, 26, 2, _rgb("b3271e"))
-    sc.circle(66, 57, 1.6, _rgb("2e2a24"))
-    sc.circle(80, 57, 1.6, _rgb("2e2a24"))
-    sc.person(24, 50, 1.0, _rgb("2e2a24"))
-    sc.person(30, 51, 1.0, _rgb("5c5348"))
-    sc.person(36, 50, 1.0, _rgb("2e2a24"))
+def tree(cv, x, gy, h, leaf, trunk=_hex("6b4423")):
+    cv.rect(x - 1, gy - h // 2, 3, h // 2, trunk)
+    cv.disc(x, gy - h // 2 - h // 6, h // 3, leaf)
+    cv.disc(x - h // 5, gy - h // 3, h // 4, _shade(leaf, 1.15))
+    cv.disc(x + h // 5, gy - h // 3, h // 4, _shade(leaf, 0.8))
 
 
-def scene_riyadh(sc):
-    sc.grad(0, 0, 100, 60, _rgb("3a2a4d"), _rgb("e08a4d"))
-    sc.circle(82, 12, 5, _rgb("f2c98a"))
-    sc.building(4, 36, 12, 24, _rgb("4a3a5e"), _rgb("6b5a7e"))
-    sc.building(18, 42, 10, 18, _rgb("3a2e4e"), _rgb("5c4a6e"))
-    sc.poly([(34, 60), (34, 16), (46, 10), (58, 16), (58, 60)],
-            _rgb("2e2440"))
-    sc.poly([(40, 52), (40, 24), (46, 20), (52, 24), (52, 52)],
-            _rgb("e08a4d"))
-    sc.building(62, 34, 12, 26, _rgb("4a3a5e"), _rgb("6b5a7e"), lit=True)
-    sc.building(76, 40, 12, 20, _rgb("3a2e4e"), _rgb("5c4a6e"))
-    sc.building(90, 44, 9, 16, _rgb("4a3a5e"), _rgb("6b5a7e"))
-    sc.line(8, 10, 52, 26, 0.8, _rgb("ffe9a8"))
-    sc.poly([(50, 23), (55, 26), (50, 29), (46, 26)], _rgb("e8e8e8"))
-    sc.burst(56, 26, 5)
-    sc.line(20, 60, 30, 30, 0.5, _rgb("ffe9a8"))
-    sc.line(80, 60, 74, 32, 0.5, _rgb("ffe9a8"))
+def burst(cv, cx, cy, r, core=_hex("ffd23f"), mid=_hex("f97316"),
+          edge=_hex("dc2626")):
+    for rr, c in ((r, edge), (int(r * 0.72), mid), (int(r * 0.45), core)):
+        cv.disc(cx, cy, rr, c)
+    for k in range(8):
+        import math
+        a = k * 0.785
+        cv.line(cx, cy, cx + int(r * 1.25 * math.cos(a)),
+                cy + int(r * 1.25 * math.sin(a)), mid, 2)
 
 
-def scene_blackfriday(sc):
-    sc.grad(0, 0, 100, 60, _rgb("d8e6ef"), _rgb("f2e6c4"))
-    sc.rect(4, 26, 28, 28, _rgb("7a2a20"))
-    sc.rect(4, 26, 28, 6, _rgb("b3271e"))
-    for wx in (8, 16, 24):
-        sc.rect(wx, 36, 5, 8, _rgb("ffd76a"))
-    sc.rect(36, 30, 28, 24, _rgb("2f5d8a"))
-    sc.rect(36, 30, 28, 6, _rgb("ffd23e"))
-    for wx in (40, 48, 56):
-        sc.rect(wx, 40, 5, 8, _rgb("d8e6ef"))
-    sc.rect(68, 34, 28, 20, _rgb("3d7a3a"))
-    sc.rect(70, 38, 6, 12, _rgb("ffd23e"))
-    sc.rect(79, 38, 6, 12, _rgb("ffd23e"))
-    sc.rect(88, 38, 6, 12, _rgb("ffd23e"))
-    sc.poly([(0, 60), (100, 60), (100, 54), (0, 54)], _rgb("8a8a86"))
-    sc.rect(20, 48, 8, 6, _rgb("b3271e"))
-    sc.rect(46, 48, 8, 6, _rgb("2f5d8a"))
-    sc.rect(72, 48, 8, 6, _rgb("ffd23e"))
-    sc.line(10, 54, 30, 44, 1.0, _rgb("b3271e"))
-    sc.line(30, 44, 52, 36, 1.0, _rgb("b3271e"))
-    sc.line(52, 36, 78, 20, 1.0, _rgb("b3271e"))
-    sc.line(78, 20, 94, 12, 1.0, _rgb("b3271e"))
+def smoke(cv, cx, cy, r, c=_hex("9aa0a6")):
+    for dx, dy, rr in ((-r, 0, r // 2), (0, -r // 2, r // 2 + 1),
+                       (r, 0, r // 2), (0, r // 3, r // 3)):
+        cv.disc(cx + dx, cy + dy, rr, _shade(c, 0.92 + (dx + r) * 0.02))
 
 
-def scene_entebbe(sc):
-    sc.grad(0, 0, 100, 60, _rgb("bcd6ea"), _rgb("e6e2c2"))
-    sc.poly([(0, 44), (100, 42), (100, 60), (0, 60)], GRASS)
-    sc.rect(8, 28, 30, 18, _rgb("f2f2ea"))
-    sc.poly([(6, 28), (40, 28), (34, 20), (12, 20)], _rgb("3d7a3a"))
-    sc.rect(20, 34, 6, 5, _rgb("b3271e"))
-    sc.rect(22, 32, 2, 9, _rgb("b3271e"))
-    for wx in (12, 30):
-        sc.rect(wx, 36, 4, 5, _rgb("7a9ab0"))
-    sc.rect(48, 34, 10, 14, _rgb("bcd6ea"))
-    sc.rect(51, 28, 4, 6, _rgb("2f5d8a"))
-    sc.circle(72, 22, 5, _rgb("c94f4f"))
-    for a in range(0, 360, 45):
-        r = math.radians(a)
-        sc.line(72 + 5 * math.cos(r), 22 + 5 * math.sin(r) * 0.6,
-                72 + 8 * math.cos(r), 22 + 8 * math.sin(r) * 0.6, 0.8,
-                _rgb("c94f4f"))
-    sc.circle(84, 34, 4, _rgb("c94f4f"))
-    for a in range(0, 360, 60):
-        r = math.radians(a)
-        sc.line(84 + 4 * math.cos(r), 34 + 4 * math.sin(r) * 0.6,
-                84 + 6.5 * math.cos(r), 34 + 6.5 * math.sin(r) * 0.6, 0.7,
-                _rgb("c94f4f"))
-    sc.tree(92, 46, 1.0)
-    sc.person(44, 50, 1.0, _rgb("f2f2ea"))
+# ---------------------------------------------------------------- the 13 scenes
+# Each scene(x, y, w, h): sky gradient, pale far layer, saturated near
+# layer, shadows and highlights throughout.
+
+def sc_kunar(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("7ea6d8"), _hex("f6e8c8"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("c9a86a"), _hex("e8d5a0"))
+    cv.poly([(x, y + h * 3 // 5), (x + w // 3, y + h // 4),
+             (x + 2 * w // 3, y + h * 3 // 5)], _shade(_hex("8aa5c9"), 1.25))
+    cv.poly([(x + w // 2, y + h * 3 // 5), (x + 5 * w // 6, y + h // 5),
+             (x + w, y + h * 3 // 5)], _shade(_hex("8aa5c9"), 1.35))
+    gy = y + h - 8
+    shadow(cv, x + w // 4, gy, w // 5, _shade(_hex("c9a86a"), 0.6))
+    box2(cv, x + 8, y + h // 2, w // 2 - 8, h // 3, _hex("f3ead2"),
+         _hex("b9a06a"), _hex("fff6da"), 6, hi=_hex("ffffff"))
+    roof(cv, x + 8, y + h // 2, w // 2 - 8, _hex("b3402e"))
+    windows(cv, x + 8, y + h // 2, w // 2 - 8, h // 3, 3, 1, _hex("3b5a7a"))
+    shadow(cv, x + 3 * w // 4, gy, w // 6, _shade(_hex("c9a86a"), 0.6))
+    box2(cv, x + 5 * w // 8, y + 2 * h // 3, w // 4, h // 5, _hex("8a6f4d"),
+         _hex("5d4a33"), _hex("a98f66"), 5)
+    burst(cv, x + 3 * w // 4, y + h // 3, h // 4)
+    smoke(cv, x + 3 * w // 4, y + h // 6, h // 7)
+    person(cv, x + w // 6, gy, 13, _hex("2563eb"), _hex("1f2937"))
+    person(cv, x + w // 3, gy, 12, _hex("dc2626"), _hex("1f2937"))
 
 
-def scene_falklands(sc):
-    sc.grad(0, 0, 100, 60, _rgb("bcd6ea"), _rgb("d8e6ef"))
-    sc.poly([(0, 34), (30, 28), (60, 34), (100, 30), (100, 60), (0, 60)],
-            SEA)
-    for wy in (38, 46, 54):
-        for wx in range(0, 100, 12):
-            sc.line(wx, wy, wx + 6, wy, 0.8, _rgb("d8e6ef"))
-    sc.poly([(0, 60), (34, 60), (30, 46), (8, 46)], GRASS2)
-    sc.rect(56, 22, 30, 5, _rgb("c96a1e"))
-    sc.rect(60, 27, 3, 12, _rgb("8a4b1f"))
-    sc.rect(79, 27, 3, 12, _rgb("8a4b1f"))
-    sc.rect(66, 12, 4, 10, _rgb("5c5348"))
-    sc.rect(66, 8, 10, 4, _rgb("5c5348"))
-    sc.rect(70, 27, 6, 4, _rgb("f2f2ea"))
-    for (px, py) in ((12, 54), (20, 56)):
-        sc.circle(px, py, 2.2, _rgb("1a1a1a"))
-        sc.circle(px + 0.6, py + 0.6, 1.4, _rgb("f2f2ea"))
-        sc.poly([(px + 1.8, py - 1.6), (px + 3.2, py - 1.0),
-                 (px + 1.8, py - 0.4)], _rgb("e08a4d"))
+def sc_taipei(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("5b8fd6"), _hex("eaf3fb"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("9aa3ad"), _hex("c7ccd1"))
+    for i, (bx, bw, bh, c) in enumerate(
+            [(2, 12, 30, _hex("aebfd4")), (20, 14, 42, _hex("9fb4cc")),
+             (70, 12, 26, _hex("b9c9dc")), (86, 12, 36, _hex("a3b8d0"))]):
+        bx = x + bx * w // 100
+        bw = bw * w // 100
+        bh = bh * h // 100
+        cv.rect(bx, y + h - bh - 6, bw, bh, _shade(c, 1.15))
+    gy = y + h - 6
+    shadow(cv, x + w // 2, gy, w // 3, _shade(_hex("9aa3ad"), 0.55))
+    # Taipei 101 style tapered tower, two faces, lit top tiers
+    tx, tw = x + w // 2 - 9, 18
+    for k in range(5):
+        ww = tw - k * 2
+        yy = y + h // 6 + k * 8
+        cv.rect(tx + (tw - ww) // 2, yy, ww, 9, _shade(_hex("3f6ea5"), 1.0 + k * 0.06))
+        cv.rect(tx + (tw - ww) // 2 + ww - 3, yy, 3, 9, _shade(_hex("3f6ea5"), 0.65))
+        cv.line(tx + (tw - ww) // 2, yy, tx + (tw - ww) // 2 + ww, yy,
+                _hex("bfe3ff"), 1)
+    cv.rect(tx + 7, y + h // 6 - 6, 4, 7, _hex("2c4f73"))
+    cv.disc(tx + 9, y + h // 6 - 8, 2, _hex("ffd23f"))
+    box2(cv, x + 8, y + h // 2, 26, h // 3, _hex("e8eef4"), _hex("9fb0c2"),
+         _hex("ffffff"), 6, hi=_hex("ffffff"))
+    windows(cv, x + 8, y + h // 2, 26, h // 3, 2, 2, _hex("33506e"))
+    box2(cv, x + w - 34, y + 3 * h // 5, 26, h // 4, _hex("dfe7ef"),
+         _hex("93a5b8"), _hex("ffffff"), 6, hi=_hex("ffffff"))
+    person(cv, x + w // 4, gy, 12, _hex("1d4ed8"), _hex("1f2937"))
+    person(cv, x + w // 4 + 12, gy, 12, _hex("059669"), _hex("1f2937"))
 
 
-def scene_crete(sc):
-    sc.grad(0, 0, 100, 60, _rgb("bcd6ea"), _rgb("e8e2c8"))
-    sc.circle(84, 10, 5, _rgb("ffd76a"))
-    sc.poly([(0, 40), (100, 38), (100, 60), (0, 60)], SEA)
-    for wy in (44, 52):
-        for wx in range(0, 100, 12):
-            sc.line(wx, wy, wx + 6, wy, 0.8, _rgb("d8e6ef"))
-    sc.poly([(0, 60), (26, 60), (22, 44), (6, 44)], _rgb("b8a888"))
-    sc.rect(34, 30, 34, 9, _rgb("f2f2ea"))
-    sc.rect(34, 30, 34, 2.5, _rgb("2f5d8a"))
-    sc.rect(40, 24, 6, 6, _rgb("f2f2ea"))
-    sc.rect(52, 20, 3, 10, _rgb("8a8a86"))
-    sc.rect(72, 42, 18, 5, _rgb("e08a4d"))
-    sc.rect(72, 42, 18, 1.5, _rgb("f2f2ea"))
-    sc.person(76, 40, 0.9, _rgb("b3271e"))
-    sc.person(82, 40, 0.9, _rgb("2f5d8a"))
-    sc.circle(50, 14, 1.2, _rgb("3a3a3a"))
-    sc.rect(44, 15, 12, 1.2, _rgb("3a3a3a"))
-    sc.line(44, 15, 40, 20, 0.8, _rgb("3a3a3a"))
-    sc.line(56, 15, 60, 20, 0.8, _rgb("3a3a3a"))
+def sc_melbourne(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("6fa8dc"), _hex("fdf3d0"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("7d9b6a"), _hex("b5cf9f"))
+    cv.poly([(x, y + h * 3 // 5), (x + w // 4, y + h // 4),
+             (x + w // 2, y + h * 3 // 5)], _shade(_hex("8aa5c9"), 1.3))
+    gy = y + h - 7
+    shadow(cv, x + w // 2, gy, w // 3, _shade(_hex("7d9b6a"), 0.55))
+    box2(cv, x + w // 4, y + h // 3, w // 2, h // 3, _hex("f0e6c8"),
+         _hex("b3a37e"), _hex("fff8e0"), 7, hi=_hex("ffffff"))
+    cv.poly([(x + w // 4 - 2, y + h // 3), (x + w // 2, y + h // 3 - 12),
+             (x + 3 * w // 4 + 2, y + h // 3)], _hex("8a6d3b"))
+    for i in range(4):
+        cx = x + w // 4 + 8 + i * (w // 2 - 16) // 3
+        cv.rect(cx, y + h // 2 - 4, 4, h // 6, _hex("fff8e0"))
+    # tram, two faces, highlight along its roof
+    ty = y + 3 * h // 4
+    cv.ellipse(x + w // 2, ty + 10, w // 3, 3, _shade(_hex("7d9b6a"), 0.55))
+    cv.rect(x + w // 6, ty - 8, 2 * w // 3, 12, _hex("0e7490"))
+    cv.rect(x + 5 * w // 6 - 6, ty - 8, 6, 12, _shade(_hex("0e7490"), 0.6))
+    cv.line(x + w // 6, ty - 8, x + 5 * w // 6, ty - 8, _hex("a5f3fc"), 2)
+    windows(cv, x + w // 6, ty - 8, 2 * w // 3, 12, 5, 1, _hex("fef9c3"))
+    tree(cv, x + 12, gy, 16, _hex("2f7a3d"))
+    tree(cv, x + w - 12, gy, 14, _hex("3d8b4f"))
 
 
-def scene_parade(sc):
-    sc.grad(0, 0, 100, 60, _rgb("a8c8e0"), _rgb("e8e2c8"))
-    sc.building(2, 38, 12, 22, _rgb("8fa3b8"), _rgb("6b8296"))
-    sc.building(16, 44, 10, 16, _rgb("7a94a8"), _rgb("5d7488"))
-    sc.building(76, 36, 12, 24, _rgb("8fa3b8"), _rgb("6b8296"))
-    sc.building(90, 44, 9, 16, _rgb("7a94a8"), _rgb("5d7488"))
-    sc.poly([(0, 60), (100, 60), (100, 54), (0, 54)], _rgb("9a9a92"))
-    star = []
-    for i in range(10):
-        ang = -math.pi / 2 + math.pi * i / 5.0
-        rr = 9 if i % 2 == 0 else 4
-        star.append((50 + rr * math.cos(ang), 16 + rr * math.sin(ang) * 0.6))
-    sc.poly(star, _rgb("ffd23e"))
-    sc.line(46, 24, 42, 40, 0.6, _rgb("5c5348"))
-    sc.line(54, 24, 58, 40, 0.6, _rgb("5c5348"))
-    sc.rect(34, 42, 16, 8, _rgb("b3271e"))
-    sc.rect(52, 42, 16, 8, _rgb("2f5d8a"))
-    sc.rect(36, 44, 4, 4, _rgb("ffd23e"))
-    sc.rect(54, 44, 4, 4, _rgb("ffd23e"))
-    for (cx, cy, c) in ((10, 12, _rgb("b3271e")), (22, 8, _rgb("2f5d8a")),
-                        (70, 10, _rgb("ffd23e")), (88, 14, _rgb("b3271e")),
-                        (30, 20, _rgb("3d7a3a")), (64, 20, _rgb("b3271e"))):
-        sc.circle(cx, cy, 1.0, c)
-    sc.person(24, 54, 0.9, _rgb("3b6ea5"))
-    sc.person(76, 54, 0.9, _rgb("b3543f"))
+def sc_magway(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("c97b4a"), _hex("fbe3c2"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("a8895a"), _hex("d9c08a"))
+    gy = y + h - 7
+    shadow(cv, x + w // 4, gy, w // 5, _shade(_hex("a8895a"), 0.55))
+    box2(cv, x + 8, y + h // 2, w // 3, h // 3, _hex("f3ead2"),
+         _hex("b9a06a"), _hex("fff6da"), 6, hi=_hex("ffffff"))
+    roof(cv, x + 8, y + h // 2, w // 3, _hex("7c3aed"))
+    # tiered monastery roof, background paler
+    mx, mw = x + 3 * w // 5, w // 3
+    for k in range(3):
+        ww = mw - k * 8
+        yy = y + h // 2 - k * 7
+        cv.poly([(mx + (mw - ww) // 2 - 3, yy), (mx + mw // 2, yy - 7),
+                 (mx + (mw - ww) // 2 + ww + 3, yy)], _shade(_hex("b45309"), 1.1 - k * 0.08))
+    cv.rect(mx + 6, y + h // 2, mw - 12, h // 3, _hex("e8d5a0"))
+    cv.line(x + w // 8, y + h // 5, x + w // 3, y + h // 4, _hex("374151"), 3)
+    cv.ellipse(x + w // 4, y + h // 5 - 2, 6, 2, _hex("374151"))
+    burst(cv, x + 2 * w // 3, y + h // 3, h // 5)
+    smoke(cv, x + w // 2, y + h // 5, h // 8)
+    person(cv, x + w // 6, gy, 11, _hex("7c3aed"), _hex("1f2937"))
 
 
-def scene_peru(sc):
-    sc.grad(0, 0, 100, 60, _rgb("bcd6ea"), _rgb("e8dfc8"))
-    sc.poly([(0, 40), (26, 16), (52, 40), (74, 22), (100, 40), (100, 60),
-             (0, 60)], _rgb("5d8f47"))
-    sc.poly([(0, 48), (30, 30), (60, 48), (100, 36), (100, 60), (0, 60)],
-            _rgb("3d7a3a"))
-    sc.poly([(0, 60), (100, 60), (100, 54), (0, 54)], _rgb("7a9a5c"))
-    sc.smoke(70, 40, 3.0)
-    sc.rect(34, 24, 30, 7, _rgb("b3271e"))
-    sc.rect(64, 26, 8, 5, _rgb("8f1d16"))
-    sc.rect(40, 20, 12, 5, _rgb("f2f2ea"))
-    sc.rect(30, 24, 5, 6, _rgb("2f5d8a"))
-    sc.rect(28, 21, 44, 1.4, _rgb("3a3a3a"))
-    sc.circle(34, 31, 1.4, _rgb("2e2a24"))
-    sc.circle(60, 31, 1.4, _rgb("2e2a24"))
-    sc.line(36, 32, 34, 38, 0.8, _rgb("3a3a3a"))
-    sc.line(58, 32, 60, 38, 0.8, _rgb("3a3a3a"))
-    sc.tree(10, 54, 1.1)
-    sc.tree(88, 54, 1.1)
+def sc_kyiv(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("1e2a4a"), _hex("f5c96b"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("5b6470"), _hex("8a93a3"))
+    for i, (bx, bw, bh) in enumerate([(4, 14, 34), (24, 12, 46), (42, 14, 30),
+                                      (62, 12, 40), (80, 14, 28)]):
+        bx = x + bx * w // 100
+        bw = bw * w // 100
+        bh = bh * h // 100
+        cv.rect(bx, y + h - bh - 6, bw, bh, _shade(_hex("6b7a94"), 1.05 + (i % 2) * 0.12))
+        cv.rect(bx + bw - 3, y + h - bh - 6, 3, bh, _shade(_hex("6b7a94"), 0.6))
+        cv.line(bx, y + h - bh - 6, bx + bw, y + h - bh - 6, _hex("ffd97a"), 1)
+    gy = y + h - 6
+    for dx, dy in ((18, 12), (38, 8), (62, 14), (80, 10)):
+        cv.disc(x + dx * w // 100, y + dy * h // 100, 2, _hex("ffd23f"))
+        cv.line(x + dx * w // 100 - 4, y + dy * h // 100,
+                x + dx * w // 100 + 4, y + dy * h // 100, _hex("fff3c4"), 1)
+    burst(cv, x + w // 2, y + h // 4, 7)
+    smoke(cv, x + w // 4, y + h // 3, 8)
+    smoke(cv, x + 3 * w // 4, y + h // 4, 7)
+    cv.disc(x + w // 2, y + h - 14, 5, _hex("ffd23f"))
+    cv.line(x + w // 2 - 8, y + h - 14, x + w // 2 + 8, y + h - 14,
+            _hex("fff3c4"), 2)
 
 
-SCENES = {
-    "kunar": scene_kunar, "magway": scene_magway, "kyiv": scene_kyiv,
-    "taipei": scene_taipei, "melbourne": scene_melbourne,
-    "gaza": scene_gaza, "riyadh": scene_riyadh,
-    "blackfriday": scene_blackfriday, "entebbe": scene_entebbe,
-    "falklands": scene_falklands, "crete": scene_crete,
-    "parade": scene_parade, "peru": scene_peru,
-}
+def sc_gaza(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("8fb4d9"), _hex("fdeeda"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("cbb289"), _hex("e6d3a5"))
+    gy = y + h - 7
+    shadow(cv, x + w // 3, gy, w // 4, _shade(_hex("cbb289"), 0.55))
+    box2(cv, x + 8, y + h // 2, w // 2 - 6, h // 3, _hex("f7f3e8"),
+         _hex("b8ab8d"), _hex("ffffff"), 6, hi=_hex("ffffff"))
+    cv.rect(x + 8, y + h // 2 - 5, w // 2 - 6, 5, _hex("dc2626"))
+    cv.line(x + 8, y + h // 2 - 5, x + w // 2 + 2, y + h // 2 - 5,
+            _hex("fca5a5"), 1)
+    windows(cv, x + 8, y + h // 2, w // 2 - 6, h // 3, 3, 1, _hex("3b5a7a"))
+    cv.disc(x + w // 4, y + h // 2 + 8, 4, _hex("dc2626"))
+    cv.line(x + w // 4 - 4, y + h // 2 + 8, x + w // 4 + 4, y + h // 2 + 8,
+            _hex("ffffff"), 2)
+    cv.line(x + w // 4, y + h // 2 + 4, x + w // 4, y + h // 2 + 12,
+            _hex("ffffff"), 2)
+    for i, sh in enumerate((_hex("1f2937"), _hex("374151"), _hex("4b5563"),
+                           _hex("6b7280"))):
+        person(cv, x + 3 * w // 5 + i * 11, gy, 13, sh, _hex("1f2937"))
+    tree(cv, x + w - 12, gy, 15, _hex("4d7c3a"))
 
 
-# ---------------------------------------------------------------- content
-# All wording, numbers and sources were read from the three leading
-# entries for Saturday 28 November 2026; where they disagree the
-# rank-1 entry governs. 44 stories in all: 13 pictured, 31 listed.
+def sc_riyadh(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("e07840"), _hex("fde8c9"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("b99c6e"), _hex("dcc49a"))
+    for i, (bx, bw, bh) in enumerate([(4, 13, 30), (22, 11, 42), (66, 13, 34),
+                                      (84, 12, 26)]):
+        bx = x + bx * w // 100
+        bw = bw * w // 100
+        bh = bh * h // 100
+        cv.rect(bx, y + h - bh - 6, bw, bh, _shade(_hex("c9a06a"), 1.1))
+        cv.rect(bx + bw - 3, y + h - bh - 6, 3, bh, _shade(_hex("c9a06a"), 0.62))
+    gy = y + h - 6
+    shadow(cv, x + w // 2, gy, w // 4, _shade(_hex("b99c6e"), 0.55))
+    # missile trail arcing down to an interception flash
+    import math
+    for k in range(9):
+        t = k / 8.0
+        px = x + w // 5 + int(t * w * 0.45)
+        py = y + h // 8 + int(t * t * h * 0.45)
+        cv.disc(px, py, 2, _hex("fff3c4") if k % 2 else _hex("fbbf24"))
+    cv.line(x + w // 5, y + h // 8, x + w // 5 + 8, y + h // 8 + 3,
+            _hex("fff3c4"), 3)
+    burst(cv, x + 2 * w // 3, y + h // 3, 9)
+    box2(cv, x + w // 3, y + 2 * h // 3, w // 3, h // 5, _hex("e8dcc0"),
+         _hex("a08a64"), _hex("fff6da"), 5, hi=_hex("ffffff"))
+    cv.disc(x + w // 2, y + h // 6, 4, _hex("ffd23f"))
 
-ADV_FIX = {
-    "A": 56, "B": 56, "C": 54, "D": 56, "E": 52, "F": 52, "G": 56,
-    "H": 56, "I": 30, "J": 44, "K": 54, "L": 52, "M": 62, "N": 56,
-    "O": 56, "P": 54, "Q": 56, "R": 56, "S": 52, "T": 54, "U": 56,
-    "V": 54, "W": 74, "X": 56, "Y": 54, "Z": 52,
-    "0": 50, "1": 48, "2": 50, "3": 52, "4": 50, "5": 52, "6": 50,
-    "7": 50, "8": 50, "9": 50,
-    "a": 44, "b": 48, "c": 48, "d": 46, "e": 48, "f": 42, "g": 48,
-    "h": 48, "i": 26, "j": 38, "k": 48, "l": 26, "m": 58, "n": 48,
-    "o": 48, "p": 48, "q": 46, "r": 44, "s": 46, "t": 40, "u": 46,
-    "v": 46, "w": 60, "x": 48, "y": 46, "z": 48,
-    " ": 18, ".": 22, ",": 22, ":": 22, ";": 22, "'": 20, "-": 40,
-    "\u2013": 48, "\u2014": 56, "\u00b7": 20, "\u2022": 24, "/": 36,
-    "(": 28, ")": 28, "%": 58, "$": 52, "!": 24, "?": 48, "+": 48,
-    "=": 48, "~": 46, "\u00b0": 22, '"': 30, "[": 26, "]": 26,
-    "\u00e9": 48,
-}
-for _ch, _adv in ADV_FIX.items():
-    GLYPHS[_ch] = (_adv, GLYPHS[_ch][1])
 
-REGION_COLORS = {
-    "EUROPE": _rgb("2b5ea7"), "MIDDLE EAST": _rgb("8a4b1f"),
-    "LATIN AM.": _rgb("c96a1e"), "N. AMERICA": _rgb("b3271e"),
-    "E. ASIA": _rgb("7a3fa0"), "AFRICA": _rgb("a67c00"),
-    "S. ASIA": _rgb("a01c5c"), "SE ASIA": _rgb("0e7a6b"),
-    "OCEANIA": _rgb("3a9e4f"), "WORLD": _rgb("4a4a4a"),
-}
-# chips sum to 44
-CHIPS = [("EUROPE", 9), ("MIDDLE EAST", 6), ("LATIN AM.", 6),
-         ("N. AMERICA", 5), ("E. ASIA", 4), ("AFRICA", 4),
-         ("SE ASIA", 3), ("OCEANIA", 3), ("S. ASIA", 2), ("WORLD", 2)]
+def sc_blackfriday(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 2 // 5, _hex("3b6ea5"), _hex("fde68a"))
+    ground(cv, x, y + h * 2 // 5, w, h * 3 // 5, _hex("8a7a5c"), _hex("c9b88f"))
+    gy = y + h - 7
+    # shopfronts, two faces, lit awnings
+    for i, (bx, aw, c) in enumerate([(4, 26, _hex("b91c1c")),
+                                     (36, 26, _hex("1d4ed8")),
+                                     (68, 26, _hex("15803d"))]):
+        bx = x + bx * w // 100
+        aw = aw * w // 100
+        shadow(cv, bx + aw // 2, gy, aw // 2, _shade(_hex("8a7a5c"), 0.55))
+        box2(cv, bx, y + h // 2, aw, h // 3, _shade(c, 1.25), _shade(c, 0.7),
+             _shade(c, 1.5), 5, hi=_hex("ffffff"))
+        cv.rect(bx, y + h // 2, aw, 6, _hex("fef3c7"))
+        windows(cv, bx, y + h // 2, aw, h // 3, 2, 1, _hex("fef9c3"))
+    # rising chart arrow over the shops
+    cv.line(x + 8, y + h // 3, x + w // 3, y + h // 4, _hex("dc2626"), 3)
+    cv.line(x + w // 3, y + h // 4, x + 2 * w // 3, y + h // 5, _hex("dc2626"), 3)
+    cv.line(x + 2 * w // 3, y + h // 5, x + w - 8, y + h // 8, _hex("dc2626"), 3)
+    cv.poly([(x + w - 8, y + h // 8), (x + w - 16, y + h // 8 + 1),
+             (x + w - 10, y + h // 8 + 9)], _hex("dc2626"))
+    person(cv, x + w // 4, gy, 12, _hex("f59e0b"), _hex("1f2937"))
+    person(cv, x + 3 * w // 4, gy, 12, _hex("7c3aed"), _hex("1f2937"))
 
-UTC_STRIP = ("01:24 Houthi missile intercepted \u00b7 04:33 Kunar depot "
-             "blast \u00b7 06:19 Drones hit Kyiv \u00b7 09:42 Myanmar strike "
-             "reported \u00b7 11:30 Kerch bridge attacked \u00b7 16:30 "
-             "Albanese lands in Mexico City")
 
-TAG_COLORS = {"OFFICIAL": _rgb("2e7d32"), "CONFIRMED": NAVY,
-              "REPORTED": _rgb("a67c00"), "CLAIM": RED}
+def sc_entebbe(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("5da271"), _hex("e8f7e0"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("6f9a52"), _hex("a9cf8a"))
+    cv.poly([(x, y + h * 3 // 5), (x + w // 4, y + h // 4),
+             (x + w // 2, y + h * 3 // 5)], _shade(_hex("7fb069"), 1.2))
+    cv.poly([(x + w // 2, y + h * 3 // 5), (x + 3 * w // 4, y + h // 3),
+             (x + w, y + h * 3 // 5)], _shade(_hex("7fb069"), 1.3))
+    gy = y + h - 7
+    shadow(cv, x + w // 3, gy, w // 4, _shade(_hex("6f9a52"), 0.55))
+    box2(cv, x + 8, y + h // 2, w // 2 - 6, h // 3, _hex("f7f3e8"),
+         _hex("b8ab8d"), _hex("ffffff"), 6, hi=_hex("ffffff"))
+    cv.rect(x + 8, y + h // 2 - 4, w // 2 - 6, 4, _hex("059669"))
+    cv.disc(x + w // 4, y + h // 2 + 9, 4, _hex("059669"))
+    cv.line(x + w // 4 - 4, y + h // 2 + 9, x + w // 4 + 4, y + h // 2 + 9,
+            _hex("ffffff"), 2)
+    cv.line(x + w // 4, y + h // 2 + 5, x + w // 4, y + h // 2 + 13,
+            _hex("ffffff"), 2)
+    # vial + syringe, foreground, with highlight
+    cv.rect(x + 3 * w // 5, y + h // 2, 8, 16, _hex("dbeafe"))
+    cv.rect(x + 3 * w // 5 + 2, y + h // 2, 2, 16, _hex("ffffff"))
+    cv.rect(x + 3 * w // 5 - 1, y + h // 2 - 3, 10, 3, _hex("1d4ed8"))
+    cv.line(x + 4 * w // 5, y + h // 2 + 2, x + 4 * w // 5 + 8, y + h - 12,
+            _hex("94a3b8"), 2)
+    cv.rect(x + 4 * w // 5 - 2, y + h // 2, 5, 10, _hex("e2e8f0"))
+    person(cv, x + w // 6, gy, 12, _hex("ffffff"), _hex("1f2937"))
+    tree(cv, x + w - 12, gy, 15, _hex("2f7a3d"))
 
+
+def sc_falklands(cv, x, y, w, h):
+    sky(cv, x, y, w, h // 2, _hex("6ea8d8"), _hex("eaf3fb"))
+    sea = _hex("2f6f9f")
+    cv.vgrad(x, y + h // 2, w, h // 2, _hex("7fb2d9"), _hex("1d4e6e"))
+    for i in range(3):
+        yy = y + h // 2 + 6 + i * 7
+        cv.line(x + 4 + i * 9, yy, x + w - 8 - i * 7, yy, _hex("bfe3ff"), 2)
+    gy = y + h - 8
+    shadow(cv, x + w // 2, gy, w // 3, _shade(sea, 0.5))
+    # oil rig: legs, two-face deck, derrick
+    cv.rect(x + w // 4, y + h // 3, 4, h // 2, _hex("374151"))
+    cv.rect(x + 3 * w // 4 - 4, y + h // 3, 4, h // 2, _hex("374151"))
+    box2(cv, x + w // 5, y + h // 3 - 8, 3 * w // 5, 12, _hex("f59e0b"),
+         _hex("92400e"), _hex("fcd34d"), 5, hi=_hex("fef3c7"))
+    cv.poly([(x + w // 2 - 3, y + h // 3 - 8), (x + w // 2, y + h // 8),
+             (x + w // 2 + 3, y + h // 3 - 8)], _hex("374151"))
+    cv.line(x + w // 2 - 3, y + h // 3 - 8, x + w // 2, y + h // 8,
+            _hex("9ca3af"), 1)
+    cv.disc(x + w // 2, y + h // 8 - 2, 2, _hex("dc2626"))
+    cv.ellipse(x + w // 6, y + h - 12, 10, 3, _hex("bfe3ff"))
+
+
+def sc_crete(cv, x, y, w, h):
+    sky(cv, x, y, w, h // 2, _hex("5b9bd5"), _hex("fdf0c9"))
+    cv.vgrad(x, y + h // 2, w, h // 2, _hex("6fb0dc"), _hex("155e8a"))
+    for i in range(3):
+        yy = y + h // 2 + 6 + i * 7
+        cv.line(x + 6 + i * 8, yy, x + w - 10 - i * 6, yy, _hex("bfe3ff"), 2)
+    # lighthouse, background paler
+    cv.rect(x + w - 20, y + h // 4, 8, h // 2, _hex("f3ead2"))
+    cv.rect(x + w - 20, y + h // 4, 8, 4, _hex("dc2626"))
+    cv.disc(x + w - 16, y + h // 4 - 3, 3, _hex("ffd23f"))
+    # two rescue boats, two faces, highlight on the waterline
+    for bx, bw in ((8, w // 3), (w // 2, w // 3)):
+        by = y + 2 * h // 3
+        cv.ellipse(x + bx + bw // 2, by + 8, bw // 2, 3, _shade(_hex("155e8a"), 0.6))
+        cv.poly([(x + bx, by), (x + bx + bw, by), (x + bx + bw - 5, by + 8),
+                 (x + bx + 5, by + 8)], _hex("dc2626"))
+        cv.line(x + bx, by, x + bx + bw, by, _hex("fecaca"), 2)
+        cv.rect(x + bx + bw // 2 - 3, by - 9, 6, 9, _hex("f7f3e8"))
+        person(cv, x + bx + bw // 3, by - 2, 10, _hex("f59e0b"), _hex("1f2937"))
+        cv.ring(x + bx + 2 * bw // 3, by - 4, 4, 2, _hex("f59e0b"))
+    cv.ring(x + w // 2, y + h // 2 + 10, 5, 2, _hex("f59e0b"))
+
+
+def sc_parade(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("7ea6d8"), _hex("fdf3d0"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("9aa3ad"), _hex("c7ccd1"))
+    for i, (bx, bw, bh) in enumerate([(2, 12, 30), (84, 12, 34)]):
+        bx = x + bx * w // 100
+        bw = bw * w // 100
+        bh = bh * h // 100
+        cv.rect(bx, y + h - bh - 6, bw, bh, _shade(_hex("aebfd4"), 1.15))
+    gy = y + h - 6
+    # big balloon, gradient by stacked discs, highlight arc
+    bx, by = x + w // 2, y + h // 4
+    for r, c in ((16, _hex("dc2626")), (13, _hex("ef4444")),
+                 (10, _hex("f87171")), (7, _hex("fca5a5"))):
+        cv.disc(bx, by, r, c)
+    cv.line(bx - 8, by - 8, bx - 2, by - 12, _hex("fecaca"), 2)
+    cv.line(bx, by + 16, bx, by + 22, _hex("374151"), 1)
+    cv.disc(bx - 10, by + 24, 2, _hex("374151"))
+    cv.disc(bx + 10, by + 24, 2, _hex("374151"))
+    # marching band, foreground
+    for i, sh in enumerate((_hex("1d4ed8"), _hex("dc2626"), _hex("15803d"),
+                           _hex("b45309"))):
+        px = x + w // 6 + i * (2 * w // 3) // 3
+        shadow(cv, px, gy, 8, _shade(_hex("9aa3ad"), 0.5))
+        person(cv, px, gy, 13, sh, _hex("1f2937"))
+        cv.disc(px + 6, gy - 12, 3, _hex("f59e0b"))
+    cv.disc(x + w // 5, y + h // 5, 4, _hex("f59e0b"))
+    cv.disc(x + 4 * w // 5, y + h // 6, 3, _hex("1d4ed8"))
+
+
+def sc_peru(cv, x, y, w, h):
+    sky(cv, x, y, w, h * 3 // 5, _hex("7ea6d8"), _hex("f6e8c8"))
+    # mountains: far ridge pale blue, near ridge darker green
+    cv.poly([(x, y + h * 3 // 5), (x + w // 4, y + h // 6),
+             (x + w // 2, y + h * 3 // 5)], _shade(_hex("8aa5c9"), 1.35))
+    cv.poly([(x + w // 3, y + h * 3 // 5), (x + 2 * w // 3, y + h // 8),
+             (x + w, y + h * 3 // 5)], _shade(_hex("8aa5c9"), 1.25))
+    cv.poly([(x, y + h * 3 // 5), (x + w // 3, y + h // 3),
+             (x + 2 * w // 3, y + h * 3 // 5)], _hex("5d7d4f"))
+    ground(cv, x, y + h * 3 // 5, w, h * 2 // 5, _hex("7d9b6a"), _hex("b5cf9f"))
+    gy = y + h - 7
+    # helicopter: two-face body, lit rotor, cast shadow
+    hx, hy = x + w // 2, y + h // 4
+    cv.ellipse(hx, gy, 18, 3, _shade(_hex("7d9b6a"), 0.5))
+    cv.line(hx - 16, hy - 8, hx + 16, hy - 8, _hex("9ca3af"), 2)
+    cv.line(hx, hy - 8, hx, hy - 2, _hex("374151"), 2)
+    cv.ellipse(hx, hy, 9, 6, _hex("15803d"))
+    cv.ellipse(hx + 2, hy - 1, 6, 4, _shade(_hex("15803d"), 1.3))
+    cv.line(hx + 8, hy, hx + 20, hy + 2, _hex("166534"), 2)
+    cv.disc(hx - 4, hy, 2, _hex("bfe3ff"))
+    cv.line(hx - 8, hy + 6, hx + 8, hy + 6, _hex("a7f3d0"), 1)
+    person(cv, x + w // 6, gy, 12, _hex("dc2626"), _hex("1f2937"))
+    tree(cv, x + w - 12, gy, 14, _hex("2f7a3d"))
+
+
+SCENES = [sc_kunar, sc_taipei, sc_melbourne, sc_magway, sc_kyiv, sc_gaza,
+          sc_riyadh, sc_blackfriday, sc_entebbe, sc_falklands, sc_crete,
+          sc_parade, sc_peru]
+
+# ---------------------------------------------------------------- the 44 stories
+
+# heroes: (number, place, kicker, headline, body, why, source, tag, badge)
 HEROES = [
-    {"num": 1, "place": "KUNAR", "field": "DISASTER", "scene": "kunar",
-     "stat": "10 DEAD \u00b7 110 HURT",
-     "headline": "Blast beside Afghan school kills 10 students",
-     "summary": "A mining-explosives depot beside a middle school in "
-                "Asadabad blew up on Saturday.",
-     "why": "Officials blame depot carelessness.",
-     "source": "BBC \u00b7 NPR", "tag": "REPORTED"},
-    {"num": 2, "place": "TAIPEI", "field": "ELECTION", "scene": "taipei",
-     "stat": "KMT HOLDS TAIPEI",
-     "headline": "Taiwan opposition holds Taipei as ruling party gains",
-     "summary": "The KMT kept Taipei and New Taipei; the DPP nearly "
-                "doubled its seats.",
-     "why": "The DPP nearly doubled its seats.",
-     "source": "THE GUARDIAN", "tag": "CONFIRMED"},
-    {"num": 3, "place": "MELBOURNE", "field": "ELECTION",
-     "scene": "melbourne", "stat": "LABOR OUT \u00b7 12 YRS",
-     "headline": "Labor loses Victoria after 12 years",
-     "summary": "Coalition wins a majority; Premier Ben Carroll "
-                "concedes and loses his seat.",
-     "why": "Coalition wins a majority.",
-     "source": "THE GUARDIAN", "tag": "CONFIRMED"},
+    (1, "KUNAR", "DISASTER",
+     "Blast beside Afghan school kills 10 students",
+     "Depot beside a middle school in Asadabad blew up.",
+     "Officials blame depot carelessness.", "BBC · NPR", "REPORTED",
+     "10 DEAD · 110 HURT"),
+    (2, "TAIPEI", "ELECTION",
+     "Taiwan opposition holds Taipei as ruling party gains",
+     "KMT kept Taipei; DPP nearly doubled its seats.",
+     "The DPP nearly doubled its seats.", "THE GUARDIAN", "CONFIRMED",
+     "KMT HOLDS TAIPEI"),
+    (3, "MELBOURNE", "ELECTION",
+     "Labor loses Victoria after 12 years",
+     "Coalition wins a majority; Carroll concedes.",
+     "Coalition wins a majority.", "THE GUARDIAN", "CONFIRMED",
+     "LABOR OUT · 12 YRS"),
 ]
 
+# mediums: (number, place, kicker, headline, body, source, tag, badge)
 MEDIUMS = [
-    {"num": 4, "place": "MAGWAY", "field": "WAR", "scene": "magway",
-     "stat": "30+ DEAD",
-     "headline": "Myanmar airstrike on school kills at least 30",
-     "summary": "Four 500-pound bombs hit a school and monastery, "
-                "the opposition said on Saturday.",
-     "why": "Reported Saturday; toll unverified.",
-     "source": "REUTERS", "tag": "REPORTED"},
-    {"num": 5, "place": "KYIV", "field": "WAR", "scene": "kyiv",
-     "stat": "1,246 DOWNED \u2014 CLAIM",
-     "headline": "Russia says it downed 1,246 Ukrainian drones",
-     "summary": "Moscow claims a near-record night; Ukraine reports "
-                "nine killed, Kyiv hit.",
-     "why": "Ukraine also hit three refineries.",
-     "source": "REUTERS", "tag": "CLAIM"},
-    {"num": 6, "place": "GAZA CITY", "field": "WAR", "scene": "gaza",
-     "stat": "MSF CLINIC HIT",
-     "headline": "Funerals for two MSF guards killed in Gaza strike",
-     "summary": "Mourners bury two watchmen; MSF says the clinic was "
-                "marked, Israel says Hamas.",
-     "source": "AP", "tag": "REPORTED"},
-    {"num": 7, "place": "RIYADH", "field": "WAR", "scene": "riyadh",
-     "stat": "MISSILE INTERCEPTED",
-     "headline": "Saudi intercepts Houthi missile aimed at Riyadh",
-     "summary": "A ballistic missile was also downed; strikes on "
-                "Sanaa wounded at least 15.",
-     "source": "AP", "tag": "REPORTED"},
-    {"num": 8, "place": "NEW YORK", "field": "BUSINESS",
-     "scene": "blackfriday", "stat": "$13.1BN",
-     "headline": "Black Friday online spend hits record $13.1bn",
-     "summary": "Adobe counts Friday\u2019s online takings up 11.1%, "
-                "beating its $12.9bn forecast.",
-     "source": "REUTERS", "tag": "CONFIRMED"},
-    {"num": 9, "place": "ENTEBBE", "field": "HEALTH", "scene": "entebbe",
-     "stat": "FIRST mRNA TRIAL",
-     "headline": "Uganda starts Africa\u2019s first mRNA Ebola trial",
-     "summary": "Targeting Bundibugyo Ebola, which has no licensed "
-                "vaccine, with Moderna.",
-     "source": "AL JAZEERA", "tag": "OFFICIAL"},
-    {"num": 10, "place": "FALKLANDS", "field": "LAW", "scene": "falklands",
-     "stat": "TRIBUNAL 18\u20133",
-     "headline": "Tribunal rejects Argentina bid to halt oil drilling",
-     "summary": "Voted 18\u20133 it has no say over sovereignty, clearing "
-                "the Sea Lion oil project.",
-     "source": "REUTERS", "tag": "OFFICIAL"},
-    {"num": 11, "place": "CRETE", "field": "MIGRATION", "scene": "crete",
-     "stat": "~1,000 RESCUED",
-     "headline": "Greece rescues about 1,000 off Crete in a day",
-     "summary": "Two bodies retrieved and 41 rescued at Gavdos in a "
-                "dozen operations.",
-     "source": "REUTERS", "tag": "OFFICIAL"},
-    {"num": 12, "place": "NEW YORK", "field": "CULTURE", "scene": "parade",
-     "stat": "100TH PARADE",
-     "headline": "100th Macy\u2019s parade finally marches, two days late",
-     "summary": "Delayed by Thursday\u2019s storm, a first in 100 years, "
-                "it stepped off Saturday.",
-     "source": "AP", "tag": "CONFIRMED"},
-    {"num": 13, "place": "PERU", "field": "DISASTER", "scene": "peru",
-     "stat": "8 DEAD",
-     "headline": "Peruvian military helicopter crash kills eight",
-     "summary": "It crashed on a rescue mission in a coca region; "
-                "the pilot alone survived.",
-     "source": "BBC", "tag": "REPORTED"},
+    (4, "MAGWAY", "WAR", "Myanmar airstrike on school kills at least 30",
+     "500-pound bombs hit a school and monastery.",
+     "REUTERS", "REPORTED", "30+ DEAD"),
+    (5, "KYIV", "WAR", "Russia says it downed 1,246 Ukrainian drones",
+     "Near-record night; nine killed, Kyiv hit.",
+     "REUTERS", "CLAIM", "1,246 DOWNED — CLAIM"),
+    (6, "GAZA CITY", "WAR", "Funerals for two MSF guards killed in Gaza strike",
+     "Mourners bury two watchmen; clinic marked.",
+     "AP", "REPORTED", "MSF CLINIC HIT"),
+    (7, "RIYADH", "WAR", "Saudi intercepts Houthi missile over Riyadh",
+     "Missile downed; Sanaa strikes wounded 15.",
+     "AP", "REPORTED", "MISSILE INTERCEPTED"),
+    (8, "NEW YORK", "BUSINESS", "Black Friday online spend hits record $13.1bn",
+     "Friday online takings up 11.1%, a record.",
+     "REUTERS", "CONFIRMED", "$13.1BN"),
+    (9, "ENTEBBE", "HEALTH", "Uganda starts Africa's first mRNA Ebola trial",
+     "Bundibugyo Ebola trial; no licensed vaccine.",
+     "AL JAZEERA", "OFFICIAL", "FIRST mRNA TRIAL"),
+    (10, "FALKLANDS", "LAW", "Tribunal rejects Argentina bid to halt oil drilling",
+     "18–3 vote clears the Sea Lion oil field.",
+     "REUTERS", "OFFICIAL", "TRIBUNAL 18–3"),
+    (11, "CRETE", "MIGRATION", "Greece rescues about 1,000 off Crete in a day",
+     "Two boats retrieved, 41 rescued at Gavdos.",
+     "REUTERS", "OFFICIAL", "~1,000 RESCUED"),
+    (12, "NEW YORK", "CULTURE", "100th Macy's parade finally marches, two days late",
+     "Storm-delayed two days, it marched at last.",
+     "AP", "CONFIRMED", "100TH PARADE"),
+    (13, "PERU", "DISASTER", "Peruvian military helicopter crash kills eight",
+     "Crashed on a rescue mission in a coca region.",
+     "BBC", "REPORTED", "8 DEAD"),
 ]
+
+# also list: (number, region key, city, headline, source)
+ALSO = [
+    (14, "NA", "New York", "US stocks leave 7,000,000 without power", "BBC"),
+    (15, "NA", "San Francisco", "OpenAI countersues Apple over inside secrets", "BBC"),
+    (16, "NA", "Los Angeles", "M5.0 quake strikes off Manhattan Beach", "USGS"),
+    (17, "LA", "Brasília", "Lula picks banker Trabuco as finance minister", "La Nación"),
+    (18, "LA", "Caracas", "Venezuela to repeal opposition ban law", "Al Jazeera"),
+    (19, "LA", "Mexico City", "Albanian lands after Costa Rica banned him", "Reuters"),
+    (20, "LA", "Buenos Aires", "Senate bans gambling ads in 72-vote law", "MercoPress"),
+    (21, "EU", "Paris", "44,500 march as protest turnout falls", "Reuters"),
+    (22, "EU", "Tirana", "Students-led protest turns violent", "Reuters"),
+    (23, "EU", "Brussels", "EU summit ends with no budget deal", "CNBC"),
+    (24, "EU", "London", "Energy bills to rise 26% in January", "BBC"),
+    (25, "EU", "Paris", "S&P cuts France outlook to negative", "Reuters"),
+    (26, "EU", "Madrid", "Spain pauses on the eve of Sunday's vote", "Reuters"),
+    (27, "ME", "Jerusalem", "Netanyahu offers Elgar's first term", "Reuters"),
+    (28, "ME", "Kuwait", "Italy and Kuwait blame Iran for drone deaths", "ANSA"),
+    (29, "ME", "Baghdad", "Iran urges Iraq to reject US interference", "Reuters"),
+    (30, "ME", "Doha", "Russell takes Qatar Grand Prix pole", "Formula 1"),
+    (31, "ME", "Paris", "Eight nations urge Palestine in elections", "Reuters"),
+    (32, "AF", "Lubango", "Uganda to pull troops from E. DR Congo", "France 24"),
+    (33, "AF", "Bissau", "Junta delays elections to 2028", "Africanews"),
+    (34, "AF", "Algiers", "Algeria votes locally, 29.1% turnout", "APS"),
+    (35, "SA", "Tiruvannamalai", "Karthigai Deepam lit under count necklaces", "PTI"),
+    (36, "SEA", "Bangkok", "Thailand to ban Myanmar mining chemicals", "Reuters"),
+    (37, "SEA", "Ream", "Chinese radar spotted at Cambodian naval base", "SCMP"),
+    (38, "EA", "Shanghai", "Composite jumps 3.73%, Hang Seng up 2.1%", "CNBC"),
+    (39, "EA", "Tokyo", "Births rise for first time in 11 years", "Japan Times"),
+    (40, "EA", "Gwangju", "South Korea breaks ground on major AI centre", "Yonhap"),
+    (41, "OC", "Christchurch", "Akash Deep five-for, NZ out for 356", "Sportsstar"),
+    (42, "OC", "Canberra", "Matildas beat Colombia 3–1 in Coffs's 150th", "ABC"),
+    (43, "WO", "Geneva", "Gukesh–Sindarov Game 4 drawn, 2–2", "Sportsstar"),
+    (44, "WO", "Davis Cup", "Spain beat Britain, reach final", "AP"),
+]
+
+CHIPS = [("EUROPE", "9", "EU"), ("MIDDLE EAST", "6", "ME"),
+         ("LATIN AM.", "6", "LA"), ("N. AMERICA", "5", "NA"),
+         ("E. ASIA", "4", "EA"), ("AFRICA", "4", "AF"),
+         ("SE ASIA", "3", "SEA"), ("OCEANIA", "3", "OC"),
+         ("S. ASIA", "2", "SA"), ("WORLD", "2", "WO")]
+
+UTC_STRIP = ("01:24 Houthi missile intercepted · 04:33 Kunar depot blast · "
+             "06:29 Drones hit Kyiv · 09:42 Myanmar strike reported · "
+             "11:30 Kerch bridge attacked · 13:30 Albanian lands in Mexico City")
 
 NUMBERS = [
-    ("1,246", "drones Russia says it downed overnight"),
+    ("1,246", "drones Russia says it downed"),
     ("$13.1bn", "US Black Friday online spend, a record"),
-    ("110", "wounded in the Kunar school blast"),
-    ("~1,000", "rescued off Crete in a single day"),
+    ("110", "hurt in the Kunar school blast"),
+    ("~1,000", "rescued off Crete in one day"),
     ("$91", "Brent crude, near a barrel"),
     ("12 yrs", "Labor rule in Victoria ends"),
 ]
 
-ALSO = [
-    (14, "N. AMERICA \u00b7 New York \u2014 US storms leave 700,000 "
-         "without power (BBC)"),
-    (15, "San Francisco \u2014 OpenAI countersues Apple over trade "
-         "secrets (BBC)"),
-    (16, "Los Angeles \u2014 M5.0 quake strikes off Manhattan Beach "
-         "(USGS)"),
-    (17, "Bras\u00edlia \u2014 Lula picks banker Trabuco as finance "
-         "minister (La Naci\u00f3n)"),
-    (18, "Caracas \u2014 Venezuela to repeal opposition ban law "
-         "(Al Jazeera)"),
-    (19, "Mexico City \u2014 Albanese lands after Costa Rica barred her "
-         "(Reuters)"),
-    (20, "Buenos Aires \u2014 Senate bans gambling ads in 72-vote law "
-         "(MercoPress)"),
-    (21, "EUROPE \u00b7 Paris \u2014 44,500 march as protest turnout falls "
-         "(Reuters)"),
-    (22, "Tirana \u2014 Student-led protest turns violent (Reuters)"),
-    (23, "Brussels \u2014 EU summit ends with no budget deal (CNBC)"),
-    (24, "London \u2014 Energy bills to rise 26% in January (BBC)"),
-    (25, "EUROPE \u00b7 Paris \u2014 S&P cuts France outlook to negative "
-         "(France 24)"),
-    (26, "Madrid \u2014 Spain pauses on the eve of Sunday\u2019s vote "
-         "(Reuters)"),
-    (27, "Jerusalem \u2014 Netanyahu offers Eisenkot first turn "
-         "(Reuters)"),
-    (28, "Kuwait \u2014 Italy and Kuwait blame Iran for drone deaths "
-         "(ANSA)"),
-    (29, "Baghdad \u2014 Iran urges Iraq to reject US interference "
-         "(Reuters)"),
-    (30, "Doha \u2014 Russell takes Qatar Grand Prix pole (Formula 1)"),
-    (31, "Paris \u2014 Eight nations urge Palestinian elections "
-         "(Reuters)"),
-    (32, "AFRICA \u00b7 Lubero \u2014 Uganda to pull troops from E. DR "
-         "Congo (France 24)"),
-    (33, "Bissau \u2014 Junta delays elections to 2028 (Africanews)"),
-    (34, "Algiers \u2014 Algeria votes locally, 21.9% turnout (APS)"),
-    (35, "Tiruvannamalai \u2014 Karthigai Deepam lit under court "
-         "receivers (PTI)"),
-    (36, "Bangkok \u2014 Thailand to ban Myanmar mining chemicals "
-         "(Reuters)"),
-    (37, "Ream \u2014 Chinese radar spotted at Cambodia naval base "
-         "(SCMP)"),
-    (38, "E. ASIA \u00b7 Shanghai \u2014 Composite jumps 3.73%, Hang Seng "
-         "up 2.1% (CNBC)"),
-    (39, "Tokyo \u2014 Births rise for first time in 11 years "
-         "(Japan Times)"),
-    (40, "Gangwon \u2014 South Korea breaks ground on major AI centre "
-         "(Yonhap)"),
-    (41, "Christchurch \u2014 Akash Deep five-for, NZ out for 356 "
-         "(Sportstar)"),
-    (42, "Canberra \u2014 Matildas beat Colombia 3-1 in Catley\u2019s "
-         "150th (ABC)"),
-    (43, "WORLD \u00b7 Geneva \u2014 Gukesh\u2013Sindarov Game 4 drawn, 2-2 "
-         "(Sportstar)"),
-    (44, "Davis Cup \u2014 Spain beat Britain, reach final (AP)"),
-]
+MAP_PINS = [(1, "Asadabad"), (2, "Taipei"), (3, "Melbourne"), (4, "Magway"),
+            (5, "Kyiv"), (6, "Gaza City"), (7, "Riyadh"), (8, "New York"),
+            (9, "Entebbe"), (10, "Falklands"), (11, "Crete"),
+            (12, "New York"), (13, "Peru")]
 
-MAP_PINS = [
-    (1, "Asadabad", 67, 16), (2, "Taipei", 82.5, 20.3),
-    (3, "Melbourne", 87, 44), (4, "Magway", 74, 21),
-    (5, "Kyiv", 56, 10), (6, "Gaza City", 58, 18),
-    (7, "Riyadh", 62, 22), (8, "New York", 27, 14),
-    (9, "Entebbe", 56, 30), (10, "Falklands", 33, 49.5),
-    (11, "Crete", 54.2, 17.1), (12, "New York", 23, 13),
-    (13, "Peru", 27, 35),
-]
+# pin positions on the map panel (fractions of the map rect)
+PIN_XY = {1: (0.66, 0.36), 2: (0.86, 0.45), 3: (0.90, 0.82),
+          4: (0.72, 0.52), 5: (0.49, 0.18), 6: (0.52, 0.40),
+          7: (0.58, 0.50), 8: (0.25, 0.38), 9: (0.55, 0.62),
+          10: (0.30, 0.88), 11: (0.45, 0.32), 12: (0.19, 0.33),
+          13: (0.28, 0.66)}
 
-STILL_TO_COME = ("Spain votes Sun 29 Nov \u00b7 Estonia closes Russia "
-                 "crossings 1 Dec \u00b7 Thailand mining-chemical ban "
-                 "Mon 30 Nov")
 
-DATE_CHECK = ("Left out, from an earlier day: US disables Pacific Archer "
-              "Fri 27 Nov \u00b7 Kenya cult verdict Fri 27 Nov \u00b7 "
-              "Germany EUR556bn budget Fri 27 Nov \u00b7 ICJ Rohingya "
-              "ruling 21 Nov \u00b7 $6.3bn crypto theft 29 Oct \u00b7 Norse "
-              "Atlantic filing Fri 27 Nov \u00b7 Merkury sunk off Libya "
-              "earlier in Nov \u00b7 Niger attack Fri 27 Nov")
+def tag_color(tag):
+    return {"OFFICIAL": _hex("15803d"), "CONFIRMED": _hex("1d4ed8"),
+            "REPORTED": _hex("b45309"), "CLAIM": _hex("b91c1c")}.get(tag, GREY)
 
-HOW_SURE = ("HOW SURE: OFFICIAL an authority\u2019s own word or count "
-            "\u00b7 CONFIRMED wire or two sources \u00b7 REPORTED one "
-            "named outlet \u00b7 CLAIM one side\u2019s word, unverified "
-            "\u2014 Every story happened or was first reported on "
-            "Saturday 28 November 2026 (UTC). Scenes are drawn, not "
-            "photographed.")
+
+def pill(cv, x, y, s, size, bg, fg):
+    w = int(text_w(s, size)) + 10
+    h = size + 8
+    cv.rect(x, y, w, h, bg)
+    draw_text(cv, x + 5, y + 4, s, size, fg, bold=True)
+    return w
+
+
+# ---------------------------------------------------------------- map
+
+def draw_map(cv, x, y, w, h):
+    cv.vgrad(x, y, w, h, _hex("bcd9f2"), _hex("8fc0e8"))
+    # continents as soft-coloured landmasses with borders
+    land = [
+        # North America — soft red/pink
+        ([(0.03, 0.22), (0.10, 0.10), (0.20, 0.08), (0.28, 0.16),
+          (0.26, 0.30), (0.18, 0.42), (0.10, 0.40), (0.04, 0.32)],
+         REG["NA"][1], _shade(REG["NA"][0], 0.7)),
+        # South America — soft yellow-green
+        ([(0.24, 0.52), (0.30, 0.48), (0.36, 0.54), (0.35, 0.70),
+          (0.30, 0.86), (0.26, 0.72), (0.23, 0.60)], _hex("e9f5b8"),
+         _hex("8a9a3b")),
+        # Europe — soft blue
+        ([(0.44, 0.14), (0.50, 0.10), (0.56, 0.13), (0.55, 0.22),
+          (0.50, 0.26), (0.45, 0.22)], REG["EU"][1], _shade(REG["EU"][0], 0.7)),
+        # Africa — soft orange
+        ([(0.46, 0.34), (0.54, 0.30), (0.60, 0.36), (0.58, 0.52),
+          (0.53, 0.66), (0.48, 0.58), (0.45, 0.44)], REG["AF"][1],
+         _shade(REG["AF"][0], 0.7)),
+        # Middle East — soft tan
+        ([(0.56, 0.30), (0.62, 0.28), (0.65, 0.36), (0.60, 0.42),
+          (0.56, 0.38)], REG["ME"][1], _shade(REG["ME"][0], 0.7)),
+        # Asia — soft greens/purples
+        ([(0.62, 0.12), (0.72, 0.08), (0.86, 0.12), (0.94, 0.22),
+          (0.90, 0.34), (0.80, 0.40), (0.70, 0.36), (0.64, 0.26)],
+         _hex("e3f2d5"), _hex("5b8a4a")),
+        # SE Asia islands — soft teal
+        ([(0.74, 0.46), (0.80, 0.44), (0.84, 0.50), (0.78, 0.54),
+          (0.73, 0.50)], REG["SEA"][1], _shade(REG["SEA"][0], 0.7)),
+        # Oceania — soft teal
+        ([(0.86, 0.72), (0.92, 0.70), (0.96, 0.76), (0.92, 0.84),
+          (0.87, 0.80)], REG["OC"][1], _shade(REG["OC"][0], 0.7)),
+    ]
+    for shape, fillc, bord in land:
+        pts = [(x + fx * w, y + fy * h) for fx, fy in shape]
+        cv.poly(pts, fillc)
+        for i in range(len(pts)):
+            ax, ay = pts[i]
+            bx, by = pts[(i + 1) % len(pts)]
+            cv.line(ax, ay, bx, by, bord, 2)
+    # equator hint
+    cv.line(x, y + h // 2, x + w, y + h // 2, _hex("ffffff"), 1)
+    # numbered red pins, white numbers, always on land
+    for n, _name in MAP_PINS:
+        fx, fy = PIN_XY[n]
+        px, py = int(x + fx * w), int(y + fy * h)
+        cv.disc(px, py, 8, RED2)
+        cv.disc(px, py, 8, RED2)
+        cv.ring(px, py, 8, 1, _hex("ffffff"))
+        s = str(n)
+        draw_text(cv, px - text_w(s, 9) / 2, py - 5, s, 9, _hex("ffffff"),
+                  bold=True)
 
 
 # ---------------------------------------------------------------- layout
 
-GLYPHS["\u2019"] = (20, GLYPHS["'"][1])
-GLYPHS["\u00f3"] = (48, GLYPHS["o"][1] +
-                    [([(34, 4), (42, 12)], "m")])
-GLYPHS["\u00ed"] = (26, GLYPHS["i"][1] +
-                    [([(14, 4), (22, 12)], "m")])
-GLYPHS["&"] = _glyph(52, [("A", (26, 22, 13, 10, 0, 360), "m"),
-                          ("L", [(36, 28), (16, 52)], "m"),
-                          ("L", [(16, 52), (40, 52)], "m")])
-
-
-def _box(cv, x, y, w, h):
-    cv.hline(x, y, w, INK, 1.0)
-    cv.hline(x, y + h - 1, w, INK, 1.0)
-    cv.vline(x, y, h, INK, 1.0)
-    cv.vline(x + w - 1, y, h, INK, 1.0)
-
-
-def _pill(cv, x, y, s, size, bg, fg=WHITE):
-    w = text_width(s, size, "sans") + 10
-    h = size + 6
-    cv.rect(x, y, w, h, bg)
-    draw_text(cv, x + 5, y + 3, s, size, "sans", fg)
-    return w
-
-
-def _tag(cv, xright, y, tag, size=8.0):
-    w = text_width(tag, size, "sans") + 10
-    h = size + 6
-    cv.rect(xright - w, y, w, h, TAG_COLORS[tag])
-    draw_text(cv, xright - w + 5, y + 3, tag, size, "sans", WHITE)
-    return w
-
-
-def _badge(cv, cx, cy, num, r=10.0):
-    cv.circle(cx, cy, r, RED)
-    cv.circle(cx, cy, r - 1.4, _rgb("d84a35"))
-    s = str(num)
-    draw_text_center(cv, cx, cy - 5.5, s, 11.0, "sans", WHITE)
-
-
-def _labeled(cv, x, y, label, text, size, width, leading, max_lines,
-             label_color):
-    lw = text_width(label + " ", size, "sans")
-    lines = wrap_text(text, size, "sans", width - lw)
-    if len(lines) > max_lines:
-        raise ValueError("labeled text needs %d lines, max %d: %r"
-                         % (len(lines), max_lines, text))
-    draw_text(cv, x, y, label + " ", size, "sans", label_color)
-    for i, ln in enumerate(lines):
-        xx = x + lw if i == 0 else x
-        draw_text(cv, xx, y + i * leading, ln, size, "sans", INK)
-    return y + len(lines) * leading
-
-
-PLACE_COLORS = {1: _rgb("a01c5c"), 2: _rgb("7a3fa0"), 3: _rgb("3a9e4f"),
-                4: _rgb("0e7a6b"), 5: _rgb("2b5ea7"), 6: _rgb("8a4b1f"),
-                7: _rgb("8a4b1f"), 8: _rgb("b3271e"), 9: _rgb("a67c00"),
-                10: _rgb("c96a1e"), 11: _rgb("2b5ea7"),
-                12: _rgb("b3271e"), 13: _rgb("c96a1e")}
-
-
-def _panel(cv, x, y, w, h, st, img_h, head_size, head_lead, sum_size,
-           sum_lead, place_size, sum_max=2):
-    _box(cv, x, y, w, h)
-    cv.rect(x + 1, y + 1, w - 2, img_h, PAPER2)
-    sc = Scene(cv, x + 1, y + 1, w - 2, img_h)
-    SCENES[st["scene"]](sc)
-    _badge(cv, x + 13, y + 13, st["num"])
-    sw = text_width(st["stat"], 9.0, "sans") + 10
-    cv.rect(x + w - sw - 4, y + 5, sw, 15, _rgb("1a1a1a"))
-    draw_text(cv, x + w - sw + 1, y + 8, st["stat"], 9.0, "sans", WHITE)
-    py = y + img_h + 5
-    place = st["place"] + " \u00b7 " + st["field"]
-    draw_text(cv, x + 6, py, place, place_size, "sans",
-              PLACE_COLORS[st["num"]])
-    hy = py + place_size + 5
-    end = draw_wrapped(cv, x + 6, hy, st["headline"], head_size, "serif",
-                       INK, w - 12, head_lead, max_lines=2)
-    sy = end + 2
-    send = draw_wrapped(cv, x + 6, sy, st["summary"], sum_size, "sans",
-                        _rgb("3a352c"), w - 12, sum_lead, max_lines=sum_max)
-    return send
-
-
-def _hero(cv, x, y, w, h, st):
-    send = _panel(cv, x, y, w, h, st, 70, 15.0, 17.0, 8.5, 10.5, 9.0)
-    wy = send + 3
-    _labeled(cv, x + 6, wy, "WHY IT MATTERS", st["why"], 8.0, w - 12,
-             10.0, 1, RED)
-    by = y + h - 12
-    draw_text(cv, x + 6, by, st["source"], 8.0, "sans", GREY)
-    _tag(cv, x + w - 6, by - 3, st["tag"], 8.0)
-
-
-def _medium(cv, x, y, w, h, st):
-    _panel(cv, x, y, w, h, st, 62, 12.0, 14.0, 8.0, 10.0, 8.5, sum_max=3)
-    by = y + h - 12
-    draw_text(cv, x + 6, by, st["source"], 8.0, "sans", GREY)
-    _tag(cv, x + w - 6, by - 3, st["tag"], 8.0)
-
-
-def _numbers(cv, x, y, w, h):
-    cv.rect(x, y, w, h, NAVY)
-    draw_text(cv, x + 8, y + 7, "THE DAY IN NUMBERS", 12.0, "sans", WHITE)
-    cv.hline(x + 8, y + 24, w - 16, _rgb("5a6a8a"), 1.0)
-    iy = y + 27
-    for big, lab in NUMBERS:
-        draw_text(cv, x + 8, iy, big, 15.0, "serif", WHITE)
-        draw_wrapped(cv, x + 8, iy + 14, lab, 8.0, "sans",
-                     _rgb("c8d2e4"), w - 16, 10.0, max_lines=1)
-        iy += 24
-    if iy > y + h + 1:
-        raise ValueError("numbers sidebar overflow")
-
-
-def _chips(cv, x, y, w):
-    total = 0.0
-    parts = []
-    for label, n in CHIPS:
-        s = "%s %d" % (label, n)
-        tw = text_width(s, 11.0, "sans") + 16
-        parts.append((s, tw))
-        total += tw
-    gap = (w - total) / (len(parts) - 1)
-    cx = x
-    for (s, tw), (label, _n) in zip(parts, CHIPS):
-        cv.rect(cx, y, tw, 20, REGION_COLORS[label])
-        draw_text(cv, cx + 8, y + 4.5, s, 11.0, "sans", WHITE)
-        cx += tw + gap
-
-
-def _map(cv, x, y, w, h):
-    cv.rect(x, y, w, h, _rgb("dce9f2"))
-    _box(cv, x, y, w, h)
-    # continents, in map-local 0..100 by 0..52 space
-    def mx(u):
-        return x + 6 + u / 100.0 * (w - 12)
-
-    def my(v):
-        return y + 4 + v / 52.0 * (h - 8)
-
-    def land(pts):
-        cv.poly([(mx(u), my(v)) for (u, v) in pts], _rgb("b9c9a4"))
-
-    land([(1, 4), (6, 2), (17, 2), (24, 4), (31, 8), (32, 11), (28, 13),
-          (25, 20), (22, 22), (23, 24), (25, 27), (20, 23), (16, 19),
-          (13, 14), (12, 10), (8, 6)])                          # N America
-    land([(26, 26), (33, 28), (37, 33), (34, 41), (31, 45), (28, 50),
-          (27, 48), (27, 38), (26, 35), (25, 30)])               # S America
-    land([(44, 13), (45, 16), (49, 15), (52, 14), (54, 15), (57, 13),
-          (58, 9), (57, 5), (53, 2), (49, 5), (47, 9), (45, 11)])
-                                                                 # Europe
-    land([(46, 16), (48, 15), (50, 15), (56, 18), (58, 21), (61, 26),
-          (58, 32), (56, 40), (53, 44), (51, 37), (43, 24), (44, 18)])
-                                                                 # Africa
-    land([(55, 17), (58, 14), (60, 13), (64, 6), (67, 1), (92, 2),
-          (95, 7), (90, 11), (84, 14), (81, 14), (81, 20), (77, 25),
-          (76, 29), (70, 27), (66, 21), (64, 21), (60, 24), (59, 19)])
-                                                                 # Asia
-    land([(79, 39), (84, 35), (88, 38), (90, 41), (89, 45), (86, 45),
-          (79, 44), (79, 40)])                                   # Australia
-    land([(81.8, 19.3), (83.2, 19.3), (83.2, 21.3), (81.8, 21.3)])
-                                                                 # Taiwan
-    land([(53, 16.5), (55.5, 16.5), (55.5, 17.8), (53, 17.8)])
-                                                                 # Crete
-    land([(32, 48.8), (34, 48.8), (34, 50.3), (32, 50.3)])
-                                                                 # Falklands
-    for (num, _name, u, v) in MAP_PINS:
-        px = mx(u)
-        py = my(v)
-        cv.circle(px, py, 6.5, RED)
-        s = str(num)
-        draw_text_center(cv, px, py - 3.5, s, 8.0, "sans", WHITE)
-
-
 def build():
-    cv = Canvas(W, H, SS)
-    cv.fill(PAPER)
-    mx = 10
-    cw = W - 20
+    cv = Canvas(W, H, PAPER)
+    cv.fill(0, 0, W, H, PAPER)
+    mx = 10  # side margin
 
-    # top strip
-    cv.rect(mx, 8, cw, 20, NAVY)
-    draw_text(cv, mx + 8, 12, "THE WORLD IN ONE DAY", 11.0, "sans", WHITE)
-    right = ("44 STORIES \u00b7 10 REGIONS \u00b7 13 DRAWN SCENES \u00b7 "
-             "18 SOURCES \u2014 EVERY ONE FROM SATURDAY 28 NOVEMBER 2026")
-    draw_text_right(cv, mx + cw - 8, 12, right, 11.0, "sans", WHITE)
+    # ---- top strip
+    cv.fill(0, 0, W, 20, NAVY)
+    draw_text(cv, mx, 4, "THE WORLD IN ONE DAY", 13, _hex("ffffff"), bold=True)
+    r = "44 STORIES · 10 REGIONS · 13 DRAWN SCENES · 18 SOURCES — EVERY ONE FROM SATURDAY 28 NOVEMBER 2026"
+    draw_text(cv, W - mx - text_w(r, 10), 5, r, 10, _hex("ffd23f"), bold=True)
 
-    # masthead
-    size = 66.0
-    while text_width("Saturday 28 November 2026", size, "serif") > cw:
-        size -= 1.0
-    draw_text_center(cv, W / 2.0, 32, "Saturday 28 November 2026", size,
-                     "serif", INK)
-    draw_text_center(cv, W / 2.0, 100,
-                     "A blast beside an Afghan school kills 10 \u00b7 "
-                     "Taiwan and Victoria vote \u00b7 Black Friday takings "
-                     "hit a record $13.1bn",
-                     16.5, "serif", RED, slant=0.16)
+    # ---- masthead
+    draw_text_c(cv, W // 2, 22, "Saturday 28 November 2026", 38, INK, bold=True)
+    cv.line(mx, 64, W - mx, 64, INK, 2)
+    sub = ("A blast beside an Afghan school kills 10 · Taiwan and Victoria vote · "
+           "Black Friday takings hit a record $13.1bn")
+    fs = fit_size(sub, 15, W - 2 * mx)
+    draw_text_c(cv, W // 2, 68, sub, fs, RED, bold=True)
 
-    # region chips
-    _chips(cv, mx, 122, cw)
+    # ---- region chips
+    cx = mx
+    cy = 87
+    for name, n, key in CHIPS:
+        label = name + " " + n
+        w = int(text_w(label, 12)) + 12
+        cv.rect(cx, cy, w, 18, REG[key][0])
+        draw_text(cv, cx + 6, cy + 3, label, 12, _hex("ffffff"), bold=True)
+        cx += w + 4
 
-    # UTC strip
-    cv.rect(mx, 146, cw, 20, NAVY)
-    draw_text(cv, mx + 8, 151, "SATURDAY IN UTC \u2014 " + UTC_STRIP, 8.5,
-              "sans", WHITE)
+    # ---- navy UTC strip (one line, auto-fit)
+    cv.fill(0, 109, W, 18, NAVY2)
+    utc = "UTC · " + UTC_STRIP
+    fs = fit_size(utc, 10, W - 2 * mx)
+    draw_text(cv, mx, 112, utc, fs, _hex("ffffff"))
 
-    # heroes + numbers sidebar
-    hy, hh = 170, 174
-    hw = 256
-    for i, st in enumerate(HEROES):
-        _hero(cv, mx + i * (hw + 6), hy, hw, hh, st)
-    _numbers(cv, mx + 3 * (hw + 6), hy, 218, hh)
+    # ---- heroes + Day in Numbers
+    hy = 131
+    hcard = 210
+    hcol = (W - 2 * mx - 176 - 16) // 3
+    scene_h = 50
+    for i, (num, place, kick, head, body, why, src, tag, badge) in enumerate(HEROES):
+        x = mx + i * (hcol + 8)
+        cv.frame(x, hy, hcol, hcard, LINE, 1)
+        cv.fill(x + 1, hy + 1, hcol - 2, scene_h, PAPER2)
+        SCENES[num - 1](cv, x + 1, hy + 1, hcol - 2, scene_h)
+        cv.disc(x + 14, hy + 14, 10, RED2)
+        draw_text(cv, x + 14 - text_w(str(num), 12) / 2, hy + 8, str(num), 12,
+                  _hex("ffffff"), bold=True)
+        bw = int(text_w(badge, 10)) + 10
+        cv.rect(x + hcol - bw - 4, hy + 5, bw, 16, INK)
+        draw_text(cv, x + hcol - bw + 1, hy + 8, badge, 10, _hex("ffd23f"),
+                  bold=True)
+        ty = hy + scene_h + 5
+        draw_text(cv, x + 6, ty, place + " · " + kick, 12, RED, bold=True)
+        ty += 15
+        ty = draw_para(cv, x + 6, ty, head, 15, INK, hcol - 12, lh=20,
+                       bold=True, maxlines=3)
+        ty += 2
+        ty = draw_para(cv, x + 6, ty, body, 12, INK, hcol - 12, lh=16,
+                       maxlines=2)
+        ty += 2
+        draw_text(cv, x + 6, ty, "WHY IT MATTERS", 10, RED, bold=True)
+        ty += 11
+        wfs = fit_size(why, 11, hcol - 12)
+        draw_text(cv, x + 6, ty, why, wfs, _hex("3a352a"))
+        draw_text(cv, x + 6, hy + hcard - 15, src, 11, GREY, bold=True)
+        tw = int(text_w(tag, 10)) + 8
+        cv.rect(x + hcol - tw - 6, hy + hcard - 17, tw, 14, tag_color(tag))
+        draw_text(cv, x + hcol - tw - 1, hy + hcard - 14, tag, 10,
+                  _hex("ffffff"), bold=True)
 
-    # medium rows
-    mw = 196
-    for r in range(2):
-        for c in range(5):
-            st = MEDIUMS[r * 5 + c]
-            _medium(cv, mx + c * (mw + 6), 348 + r * 164, mw, 160, st)
+    # Day in Numbers sidebar: 2 columns x 3 rows
+    sx = W - mx - 176
+    cv.fill(sx, hy, 176, hcard, NAVY)
+    draw_text(cv, sx + 8, hy + 8, "THE DAY IN NUMBERS", 13, _hex("ffd23f"),
+              bold=True)
+    for k, (big, small) in enumerate(NUMBERS):
+        col, row = k % 2, k // 2
+        bx = sx + 8 + col * 88
+        by = hy + 30 + row * 60
+        draw_text(cv, bx, by, big, 16, _hex("ffffff"), bold=True)
+        draw_para(cv, bx, by + 19, small, 9.5, _hex("dbeafe"), 82, lh=12,
+                  maxlines=3)
+        if row < 2:
+            cv.line(sx + 8, by + 56, sx + 168, by + 56, _hex("33507e"), 1)
 
-    # also section
-    ay = 698
-    draw_text(cv, mx, 678,
-              "ALSO ON SATURDAY 28 NOVEMBER \u2014 31 MORE STORIES, "
-              "BY REGION", 14.0, "serif", INK)
-    cv.hline(mx, ay - 2, cw, INK, 1.0)
-    cols = [ALSO[0:11], ALSO[11:21], ALSO[21:31]]
-    colx = [mx, mx + 340, mx + 680]
+    # ---- mediums, two rows of five
+    my = 347
+    mcol = (W - 2 * mx - 4 * 6) // 5
+    mscene = 36
+    mcard = 148
+    for row in range(2):
+        for col in range(5):
+            num, place, kick, head, body, src, tag, badge = MEDIUMS[row * 5 + col]
+            x = mx + col * (mcol + 6)
+            y = my + row * (mcard + 6)
+            cv.frame(x, y, mcol, mcard, LINE, 1)
+            cv.fill(x + 1, y + 1, mcol - 2, mscene, PAPER2)
+            SCENES[num - 1](cv, x + 1, y + 1, mcol - 2, mscene)
+            cv.disc(x + 12, y + 12, 9, RED2)
+            draw_text(cv, x + 12 - text_w(str(num), 11) / 2, y + 7, str(num),
+                      11, _hex("ffffff"), bold=True)
+            bw = int(text_w(badge, 9)) + 8
+            cv.rect(x + mcol - bw - 3, y + 4, bw, 14, INK)
+            draw_text(cv, x + mcol - bw + 1, y + 7, badge, 9, _hex("ffd23f"),
+                      bold=True)
+            ty = y + mscene + 4
+            draw_text(cv, x + 5, ty, place + " · " + kick, 11, RED, bold=True)
+            ty += 13
+            ty = draw_para(cv, x + 5, ty, head, 13, INK, mcol - 10, lh=17,
+                           bold=True, maxlines=3)
+            ty += 2
+            draw_para(cv, x + 5, ty, body, 11, INK, mcol - 10, lh=14,
+                      maxlines=2)
+            draw_text(cv, x + 5, y + mcard - 13, src, 10, GREY, bold=True)
+            tw = int(text_w(tag, 9)) + 7
+            cv.rect(x + mcol - tw - 5, y + mcard - 15, tw, 13, tag_color(tag))
+            draw_text(cv, x + mcol - tw - 1, y + mcard - 12, tag, 9,
+                      _hex("ffffff"), bold=True)
+
+    # ---- ALSO list, two even columns, colourful per country
+    ay = 655
+    draw_text(cv, mx, ay, "ALSO ON SATURDAY 28 NOVEMBER — 31 MORE STORIES, BY REGION",
+              15, INK, bold=True)
+    cv.line(mx, ay + 19, W - mx, ay + 19, INK, 2)
+    ly = ay + 25
+    row_h = 14
+    col_w = (W - 2 * mx - 8) // 2
+    cols = [ALSO[:16], ALSO[16:]]
     for ci, items in enumerate(cols):
-        yy = ay + 4
-        for num, text in items:
-            tag = str(num) + " "
-            tw = text_width(tag, 8.0, "sans")
-            draw_text(cv, colx[ci], yy, tag, 8.0, "sans", RED)
-            if text_width(text, 8.0, "sans") > 324 - tw:
-                raise ValueError("also line too wide: %r" % text)
-            draw_text(cv, colx[ci] + tw, yy, text, 8.0, "sans", INK)
-            yy += 13.5
-        if yy > 852:
-            raise ValueError("also column overflow")
+        x = mx + ci * (col_w + 8)
+        for ri, (num, key, city, head, src) in enumerate(items):
+            y = ly + ri * row_h
+            chip, tint = REG[key]
+            cv.fill(x, y, col_w, row_h - 1, tint)
+            cv.fill(x, y, 5, row_h - 1, chip)
+            cv.disc(x + 16, y + 7, 8, chip)
+            ns = str(num)
+            draw_text(cv, x + 16 - text_w(ns, 8) / 2, y + 3, ns, 8,
+                      _hex("ffffff"), bold=True)
+            line = city + ": " + head + " (" + src + ")"
+            fs = 12.5
+            while fs > 10 and text_w(line, fs) > col_w - 30:
+                fs -= 0.5
+            draw_text(cv, x + 27, y + 1, line, fs, INK)
 
-    # bottom band: map left, still-to-come / date check / how sure right
-    by = 852
-    draw_text(cv, mx, by, "WHERE IT HAPPENED", 12.0, "serif", INK)
-    draw_text(cv, mx + 150, by + 2, "pins = pictured stories", 8.0, "sans",
-              GREY)
-    _map(cv, mx, by + 16, 470, 108)
-    ly = by + 130
-    legend = ("1 Asadabad \u00b7 2 Taipei \u00b7 3 Melbourne \u00b7 4 Magway "
-              "\u00b7 5 Kyiv \u00b7 6 Gaza City \u00b7 7 Riyadh \u00b7 "
-              "8 New York \u00b7 9 Entebbe \u00b7 10 Falklands \u00b7 "
-              "11 Crete \u00b7 12 New York \u00b7 13 Peru")
-    draw_wrapped(cv, mx, ly, legend, 8.0, "sans", _rgb("3a352c"), 470,
-                 10.0, max_lines=2)
+    # ---- bottom block: map left, date check right, legend + how-sure below
+    by = 908
+    draw_text(cv, mx, by, "WHERE IT HAPPENED", 14, INK, bold=True)
+    still = ("STILL TO COME (UTC): Spain votes Sun 29 Nov · Estonia closes "
+             "Russia crossings 1 Dec · Thailand mining-chemical ban 30 Nov")
+    sfs = fit_size(still, 9, W - mx - 220)
+    draw_text(cv, W - mx - text_w(still, sfs), by + 2, still, sfs, RED,
+              bold=True)
+    map_w, map_h = 560, 64
+    draw_map(cv, mx, by + 18, map_w, map_h)
+    cv.frame(mx, by + 18, map_w, map_h, LINE, 1)
+    leg = " · ".join(str(n) + " " + nm for n, nm in MAP_PINS)
+    lfs = fit_size(leg, 9, W - 2 * mx)
+    draw_text(cv, mx, by + 18 + map_h + 2, leg, lfs, INK)
 
-    rx = 496
-    rw = W - 10 - rx
-    draw_text(cv, rx, by, "STILL TO COME (UTC)", 11.0, "sans", RED)
-    draw_wrapped(cv, rx, by + 15, STILL_TO_COME, 8.5, "sans", INK, rw,
-                 11.0, max_lines=2)
-    dy = by + 44
-    cv.rect(rx, dy - 4, rw, 58, _rgb("fbe9e4"))
-    cv.hline(rx, dy - 4, rw, RED, 1.0)
-    cv.hline(rx, dy + 53, rw, RED, 1.0)
-    cv.vline(rx, dy - 4, 58, RED, 1.0)
-    cv.vline(rx + rw - 1, dy - 4, 58, RED, 1.0)
-    draw_text(cv, rx + 4, dy, "DATE CHECK \u2014 NOT ON THIS PAGE", 11.0,
-              "sans", RED)
-    draw_wrapped(cv, rx + 4, dy + 15, DATE_CHECK, 8.0, "sans", INK, rw - 8,
-                 10.0, max_lines=3)
-    fy = by + 112
-    draw_wrapped(cv, rx, fy, HOW_SURE, 7.5, "sans", _rgb("3a352c"), rw,
-                 9.5, max_lines=3)
-    cv.hline(mx, H - 8, cw, INK, 1.0)
+    rx = mx + map_w + 12
+    rw = W - mx - rx
+    cv.frame(rx, by + 18, rw, map_h, RED, 1)
+    draw_text(cv, rx + 5, by + 21, "DATE CHECK — NOT ON THIS PAGE", 10, RED,
+              bold=True)
+    draw_para(cv, rx + 5, by + 34,
+              "US strikes Pacific Anchor Fri 27 Nov · Kenya cult verdict Fri 27 Nov · Germany EU budget Fri 27 Nov · ICJ Rohingya ruling 21 Nov · $6.3bn crypto theft 29 Oct · Norse Atlantic filing Fri 27 Nov · Mercury sunk off FL by a storm in Nov · Niger attack Fri 21 Nov",
+              8.5, INK, rw - 10, lh=11, maxlines=4)
+
+    hs = ("HOW SURE — OFFICIAL an authority's own word on count · CONFIRMED two or "
+          "more sources · REPORTED one named outlet · CLAIM one side's word, "
+          "unverified — Every story happened on or was first reported on "
+          "Saturday 28 November 2026 (UTC). Sources are drawn, not printed.")
+    hfs = fit_size(hs, 8.5, W - 2 * mx)
+    draw_para(cv, mx, by + 18 + map_h + 2 + 11, hs, hfs, INK, W - 2 * mx,
+              lh=9, maxlines=2)
     return cv
 
 
 def main():
-    outdir = "/output"
+    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(outdir, exist_ok=True)
-    cv = build()
-    pixels = cv.downsample()
-    path = os.path.join(outdir, "entry.png")
-    nbytes = write_png(path, pixels, W, H)
-    if nbytes > 1048576:
-        raise ValueError("entry.png too large: %d bytes" % nbytes)
-    print("wrote %s %dx%d %d bytes" % (path, W, H, nbytes))
+    data = build().png_bytes()
+    with open(os.path.join(outdir, "entry.png"), "wb") as f:
+        f.write(data)
 
 
 if __name__ == "__main__":
