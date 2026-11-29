@@ -1,1497 +1,1822 @@
 #!/usr/bin/env python3
-"""Sum 28 rev2 fix9: one-page broadsheet for Saturday 28 November 2026.
+"""Sum up Saturday 28 November 2026 in one broadsheet image.
 
-Rebuilt from prose. Stdlib only. Self-written PNG writer. Deterministic.
-Every letterform is a vector outline authored here; every picture is a
-layered vector scene drawn on a 3x supersampled canvas.
-
-SPACING CONTRACT (the fix9 fix): every glyph advances by exactly its ink
-width plus ONE fixed tracking value, identical for every letter. The word
-space is ONE fixed width, clearly wider than any intra-word gap. There is
-no kerning, no justification, no per-glyph spacing tweak anywhere. Text is
-wrapped only at word spaces, never inside a word. That is what keeps every
-word whole and every word separated by exactly one clear space.
+Pure standard library. Draws a 1024x1024 classic newspaper front page:
+44 stories, 13 drawn scenes, a world map, all letterforms are vector
+outlines authored in this file in a light high-contrast Didone serif for
+the masthead and a Times-like bold / regular serif for the rest.
+Writes /output/entry.png when /output exists, else ./entry.png.
+Deterministic: same bytes on every run.
 """
+import binascii
 import math
 import os
 import struct
 import sys
 import zlib
 
-SS = 3                    # supersample factor
-W, H = 1024, 1024         # final size
-SW, SH = W * SS, H * SS   # supersampled size
+W = 1024
+H = 1024
 
-CREAM = (247, 240, 220)
-INK = (20, 18, 16)
-RED = (178, 30, 28)
-NAVY = (24, 38, 94)
-PAPER = (255, 253, 246)
+# ---------------------------------------------------------------- framebuffer
+FB = bytearray(W * H * 3)
 
-# ---------------------------------------------------------------- canvas
-class Canvas:
-    def __init__(self):
-        self.px = bytearray(SW * SH * 3)
-        self.clip = (0, 0, SW, SH)   # supersampled clip rect
-        self.fill_rect(0, 0, W, H, CREAM)
+PAPER = (247, 241, 222)
+PAPER2 = (250, 245, 230)
+INK = (28, 28, 28)
+RED = (176, 30, 36)
+RED_DK = (140, 22, 28)
+NAVY = (28, 42, 74)
+NAVY_LT = (44, 62, 104)
+GOLD = (232, 182, 76)
+CREAM_TXT = (247, 241, 222)
+GREY = (107, 107, 107)
+RULE = (60, 55, 48)
 
-    def _idx(self, x, y):
-        return (y * SW + x) * 3
 
-    def fill_rect(self, x0, y0, x1, y1, col):
-        """Rect in final-pixel floats; clipped to canvas + current clip."""
-        cx0, cy0, cx1, cy1 = self.clip
-        a = max(int(math.floor(x0 * SS)), cx0)
-        b = max(int(math.floor(y0 * SS)), cy0)
-        c = min(int(math.ceil(x1 * SS)), cx1)
-        d = min(int(math.ceil(y1 * SS)), cy1)
-        if c <= a or d <= b:
-            return
-        r, g, bl = col
-        for y in range(b, d):
-            i = self._idx(a, y)
-            for x in range(a, c):
-                self.px[i] = r
-                self.px[i + 1] = g
-                self.px[i + 2] = bl
-                i += 3
+def fill_rect(x0, y0, x1, y1, c):
+    x0 = max(0, int(x0))
+    y0 = max(0, int(y0))
+    x1 = min(W, int(x1))
+    y1 = min(H, int(y1))
+    if x1 <= x0 or y1 <= y0:
+        return
+    row = bytes(c) * (x1 - x0)
+    ln = len(row)
+    for y in range(y0, y1):
+        b = (y * W + x0) * 3
+        FB[b:b + ln] = row
 
-    def poly(self, pts, col):
-        """Fill one polygon (final-pixel floats) with the nonzero rule."""
-        self.polys([pts], col)
 
-    def polys(self, contours, col):
-        """Fill several contours together with the nonzero rule, so a
-        hole contour (opposite winding) punches a real counter out of a
-        solid contour. This is what makes O, 0, 8, a, e, g work."""
-        contours = [c for c in contours if len(c) >= 3]
-        if not contours:
-            return
-        sx = [[p[0] * SS for p in pts] for pts in contours]
-        sy = [[p[1] * SS for p in pts] for pts in contours]
-        ylo = max(int(math.floor(min(min(v) for v in sy))), self.clip[1])
-        yhi = min(int(math.ceil(max(max(v) for v in sy))), self.clip[3])
-        if yhi <= ylo:
-            return
-        r, g, bl = col
-        edges = []
-        for k in range(len(contours)):
-            n = len(contours[k])
-            for i in range(n):
-                x0, y0 = sx[k][i], sy[k][i]
-                x1, y1 = sx[k][(i + 1) % n], sy[k][(i + 1) % n]
-                if y0 == y1:
-                    continue
-                edges.append((x0, y0, x1, y1))
-        for y in range(ylo, yhi):
-            yc = y + 0.5
-            cross = []
-            for (x0, y0, x1, y1) in edges:
-                if (y0 <= yc < y1) or (y1 <= yc < y0):
-                    xi = x0 + (yc - y0) * (x1 - x0) / (y1 - y0)
-                    cross.append((xi, 1 if y1 > y0 else -1))
-            if not cross:
+def _poly_spans(pts):
+    """Yield (y, x_left, x_right) integer spans for a polygon (y-down)."""
+    n = len(pts)
+    if n < 3:
+        return
+    ys = [p[1] for p in pts]
+    ymin = int(math.floor(min(ys)))
+    ymax = int(math.ceil(max(ys)))
+    if ymax < 0 or ymin >= H:
+        return
+    ymin = max(0, ymin)
+    ymax = min(H - 1, ymax)
+    edges = []
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        if y0 != y1:
+            edges.append((x0, y0, x1, y1))
+    if not edges:
+        return
+    for y in range(ymin, ymax + 1):
+        yc = y + 0.5
+        xs = []
+        for x0, y0, x1, y1 in edges:
+            if (y0 <= yc < y1) or (y1 <= yc < y0):
+                xs.append(x0 + (yc - y0) * (x1 - x0) / (y1 - y0))
+        if len(xs) < 2:
+            continue
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            xa = int(math.ceil(xs[k]))
+            xb = int(math.floor(xs[k + 1]))
+            if xb < xa:
                 continue
-            cross.sort(key=lambda t: t[0])
-            wind = 0
-            for k in range(len(cross) - 1):
-                wind += cross[k][1]
-                if wind != 0:
-                    a = max(int(math.floor(cross[k][0])), self.clip[0])
-                    b = min(int(math.ceil(cross[k + 1][0])), self.clip[2])
-                    if b > a:
-                        i = self._idx(a, y)
-                        for x in range(a, b):
-                            self.px[i] = r
-                            self.px[i + 1] = g
-                            self.px[i + 2] = bl
-                            i += 3
-
-    def circle(self, cx, cy, rad, col):
-        n = max(16, int(rad * 4))
-        pts = [(cx + rad * math.cos(2 * math.pi * i / n),
-                cy + rad * math.sin(2 * math.pi * i / n)) for i in range(n)]
-        self.poly(pts, col)
-
-    def ellipse(self, cx, cy, rx, ry, col, n=28):
-        pts = [(cx + rx * math.cos(2 * math.pi * i / n),
-                cy + ry * math.sin(2 * math.pi * i / n)) for i in range(n)]
-        self.poly(pts, col)
-
-    def vgrad(self, x0, y0, x1, y1, top, bot, steps=28):
-        for i in range(steps):
-            t0 = i / steps
-            t1 = (i + 1) / steps
-            col = tuple(int(top[k] + (bot[k] - top[k]) * (t0 + t1) / 2)
-                        for k in range(3))
-            self.fill_rect(x0, y0 + (y1 - y0) * t0, x1, y0 + (y1 - y0) * t1,
-                           col)
-
-    def hgrad(self, x0, y0, x1, y1, left, right, steps=28):
-        for i in range(steps):
-            t0 = i / steps
-            t1 = (i + 1) / steps
-            col = tuple(int(left[k] + (right[k] - left[k]) * (t0 + t1) / 2)
-                        for k in range(3))
-            self.fill_rect(x0 + (x1 - x0) * t0, y0, x0 + (x1 - x0) * t1, y1,
-                           col)
-
-    def frame(self, x0, y0, x1, y1, col, t=1.5):
-        self.fill_rect(x0, y0, x1, y0 + t, col)
-        self.fill_rect(x0, y1 - t, x1, y1, col)
-        self.fill_rect(x0, y0, x0 + t, y1, col)
-        self.fill_rect(x1 - t, y0, x1, y1, col)
-
-    def downsample(self):
-        out = bytearray(W * H * 3)
-        for y in range(H):
-            for x in range(W):
-                r = g = b = 0
-                for dy in range(SS):
-                    base = ((y * SS + dy) * SW + x * SS) * 3
-                    for dx in range(SS):
-                        i = base + dx * 3
-                        r += self.px[i]
-                        g += self.px[i + 1]
-                        b += self.px[i + 2]
-                o = (y * W + x) * 3
-                out[o] = r // 9
-                out[o + 1] = g // 9
-                out[o + 2] = b // 9
-        return out
+            if xa < 0:
+                xa = 0
+            if xb >= W:
+                xb = W - 1
+            if xb >= xa:
+                yield y, xa, xb
 
 
-def write_png(path, rgb):
+def fill_poly(pts, c, grad=None):
+    """Fill polygon with solid colour, or a vertical gradient.
+
+    grad is (colour_top, colour_bottom, y_top, y_bottom).
+    """
+    for y, xa, xb in _poly_spans(pts):
+        if grad is not None:
+            t = (y - grad[2]) / max(1.0, grad[3] - grad[2])
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            cc = tuple(int(grad[0][i] + (grad[1][i] - grad[0][i]) * t + 0.5)
+                       for i in range(3))
+        else:
+            cc = c
+        cnt = xb - xa + 1
+        b = (y * W + xa) * 3
+        FB[b:b + cnt * 3] = bytes(cc) * cnt
+
+
+def vgrad_rect(x0, y0, x1, y1, c0, c1):
+    h = max(1, int(y1) - int(y0))
+    for y in range(int(y0), int(y1)):
+        t = (y - y0) / float(h - 1) if h > 1 else 0.0
+        c = tuple(int(c0[i] + (c1[i] - c0[i]) * t + 0.5) for i in range(3))
+        fill_rect(x0, y, x1, y + 1, c)
+
+
+def hline(x0, x1, y, c, t=1):
+    fill_rect(x0, y, x1, y + t, c)
+
+
+def vline(x, y0, y1, c, t=1):
+    fill_rect(x, y0, x + t, y1, c)
+
+
+def stroke_rect(x0, y0, x1, y1, c, t=1):
+    fill_rect(x0, y0, x1, y0 + t, c)
+    fill_rect(x0, y1 - t, x1, y1, c)
+    fill_rect(x0, y0, x0 + t, y1, c)
+    fill_rect(x1 - t, y0, x1, y1, c)
+
+
+def ellipse_pts(cx, cy, rx, ry, a0=0.0, a1=360.0, n=28):
+    pts = []
+    for i in range(n + 1):
+        a = math.radians(a0 + (a1 - a0) * i / n)
+        pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+    return pts
+
+
+def circle(cx, cy, r, c):
+    fill_poly(ellipse_pts(cx, cy, r, r), c)
+
+
+def ellipse(cx, cy, rx, ry, c):
+    fill_poly(ellipse_pts(cx, cy, rx, ry), c)
+
+
+def write_png(path, fb, w, h):
     raw = bytearray()
-    stride = W * 3
-    for y in range(H):
+    stride = w * 3
+    for y in range(h):
         raw.append(0)
-        raw += rgb[y * stride:(y + 1) * stride]
+        raw += fb[y * stride:(y + 1) * stride]
+    comp = zlib.compress(bytes(raw), 6)
 
-    def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        c += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        return c
+    def chunk(typ, data):
+        out = struct.pack(">I", len(data)) + typ + data
+        return out + struct.pack(">I", binascii.crc32(typ + data) & 0xFFFFFFFF)
 
     png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
-    png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", comp)
     png += chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
+    return len(png)
+
+# ------------------------------------------------------------------- the font
+# A clean classic newspaper serif, authored here as vector outlines on a
+# 1000-unit em. Baseline y=0, y grows upward, cap height 700, x-height
+# 470, descender -230. Three cuts of one family:
+#   DIDONE -- light high-contrast display serif for the masthead:
+#             thick verticals, hairline horizontals, hairline flat serifs,
+#             normal width, generous spacing. Never bold, never condensed.
+#   BOLD   -- Times-like bold for headlines: sturdy stems, bracketed
+#             serifs, normal width, open counters.
+#   REG    -- regular weight for decks, body and labels.
+#
+# A glyph is (outlines, counters, advance): outlines are filled, counters
+# are knocked out of the glyph mask, so bowls keep open counters.
 
 
-def mix(c1, c2, t):
-    return tuple(int(c1[k] + (c2[k] - c1[k]) * t) for k in range(3))
+class Style(object):
+    def __init__(self, name, sw, hw, sr, sh, rw):
+        self.name = name
+        self.sw = sw      # vertical stem width
+        self.hw = hw      # hairline / horizontal stroke width
+        self.sr = sr      # serif flare each side
+        self.sh = sh      # serif height
+        self.rw = rw      # curved-stroke weight (rings, bowls, arches):
+                          # thinner than the stem, so counters stay open
 
 
-def shade(col, f):
-    """f<1 darkens, f>1 lightens."""
-    return tuple(max(0, min(255, int(v * f))) for v in col)
+DIDONE = Style("didone", 115, 30, 44, 20, 80)
+BOLD = Style("bold", 145, 80, 55, 35, 105)
+REG = Style("reg", 88, 55, 50, 32, 68)
 
-# ---------------------------------------------------------------- font
-# Font units: cap height 10, baseline y=0, up is negative, descender to +3.5.
-# A glyph is (ink_width_units, [contours]); every contour is clockwise on
-# screen (positive signed area in y-down coords) except holes, which are
-# reversed. All solid contours share one winding so overlaps union cleanly
-# under the nonzero fill; holes punch cleanly.
-# TRACK_U is the ONE fixed tracking added to every glyph advance.
-# SPACE_U is the ONE fixed word-space width (>= 2x tracking).
-TRACK_U = 1.3
-SPACE_U = 4.2
+CAP = 700
+XH = 470
+DESC = -230
+SPACE_ADV = 250
 
 
-def _area(pts):
-    s = 0.0
-    for i in range(len(pts)):
-        x0, y0 = pts[i]
-        x1, y1 = pts[(i + 1) % len(pts)]
-        s += x0 * y1 - x1 * y0
-    return s * 0.5
+def _R(x0, y0, x1, y1):
+    return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
 
 
-def C(pts):
-    """Clockwise-normalised contour (solid)."""
-    pts = list(pts)
-    if _area(pts) < 0:
-        pts.reverse()
+def _arc(cx, cy, rx, ry, a0, a1, n=26):
+    pts = []
+    for i in range(n + 1):
+        a = math.radians(a0 + (a1 - a0) * i / n)
+        pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
     return pts
 
 
-def HOLE(pts):
-    """Hole contour: opposite winding to a solid."""
-    pts = list(pts)
-    if _area(pts) > 0:
-        pts.reverse()
-    return pts
+def _band(cx, cy, rx, ry, t, a0, a1, n=26):
+    """A thick curved stroke: annular sector from a0 to a1 degrees."""
+    t = max(20, min(t, rx - 25, ry - 25))
+    outer = _arc(cx, cy, rx, ry, a0, a1, n)
+    inner = _arc(cx, cy, rx - t, ry - t, a1, a0, n)
+    return outer + inner
 
 
-def R(x0, y0, x1, y1):
-    return C([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+def _ring(cx, cy, rx, ry, t):
+    """Full ring: outer ellipse outline, inner ellipse counter."""
+    t = max(20, min(t, rx - 25, ry - 25))
+    return (_arc(cx, cy, rx, ry, 0, 360, 36),
+            _arc(cx, cy, rx - t, ry - t, 0, 360, 36))
 
 
-def ELL(cx, cy, rx, ry, n=26):
-    return C([(cx + rx * math.cos(2 * math.pi * i / n),
-               cy + ry * math.sin(2 * math.pi * i / n)) for i in range(n)])
+def _stem(x, w, y0, y1, P, top=True, bot=True):
+    polys = [_R(x, y0, x + w, y1)]
+    if top:
+        polys.append([(x, y1 - P.sh), (x + w, y1 - P.sh),
+                      (x + w + P.sr, y1), (x - P.sr, y1)])
+    if bot:
+        polys.append([(x - P.sr, y0), (x + w + P.sr, y0),
+                      (x + w, y0 + P.sh), (x, y0 + P.sh)])
+    return polys
 
 
-def ELH(cx, cy, rx, ry, n=26):
-    return HOLE([(cx + rx * math.cos(2 * math.pi * i / n),
-               cy + ry * math.sin(2 * math.pi * i / n)) for i in range(n)])
-
-
-def ARCBAND(cx, cy, rx, ry, t, a0, a1, n=18):
-    """Thick arc band, angles in degrees, y-down (0=east, 90=south).
-    Works for a1>a0 (clockwise) and a1<a0 (counter-clockwise)."""
-    steps = max(4, int(abs(a1 - a0) / 12))
-    outer = [(cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
-              cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / steps)))
-             for i in range(steps + 1)]
-    inner = [(cx + (rx - t) * math.cos(math.radians(a1 - (a1 - a0) * i / steps)),
-              cy + (ry - t) * math.sin(math.radians(a1 - (a1 - a0) * i / steps)))
-             for i in range(steps + 1)]
-    return C(outer + inner)
-
-
-def TLINE(x0, y0, x1, y1, w):
-    """Thick straight segment as a clockwise polygon."""
+def _diag(x0, y0, x1, y1, w):
     dx, dy = x1 - x0, y1 - y0
     ln = math.hypot(dx, dy) or 1.0
     nx, ny = -dy / ln * w / 2.0, dx / ln * w / 2.0
-    return C([(x0 - nx, y0 - ny), (x1 - nx, y1 - ny),
-              (x1 + nx, y1 + ny), (x0 + nx, y0 + ny)])
+    return [(x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
+            (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)]
 
 
-def STEM(x, y0, y1, w=1.7, stop=True, sbot=True):
-    """Vertical stem with serif feet. x is the stem centre."""
-    out = [R(x - w / 2, y0, x + w / 2, y1)]
-    if stop:
-        out.append(R(x - w / 2 - 0.9, y0, x + w / 2 + 0.9, y0 + 1.0))
-    if sbot:
-        out.append(R(x - w / 2 - 0.9, y1 - 1.0, x + w / 2 + 0.9, y1))
-    return out
+def _bar(x0, x1, y, t):
+    return [_R(x0, y, x1, y + t)]
 
 
-SW_ = 1.7  # main stem width
-
-# ---- capitals (top -10, baseline 0) ----
-GLYPHS = {}
-
-
-def _g(ch, w, contours):
-    GLYPHS[ch] = (w, contours)
-
-
-_g("A", 8.6, [TLINE(4.3, -9.8, 0.7, 0, SW_), TLINE(4.3, -9.8, 7.9, 0, SW_),
-              R(2.5, -4.4, 6.1, -3.0), R(0.0, -0.9, 1.8, 0),
-              R(6.8, -0.9, 8.6, 0)])
-_g("B", 7.6, STEM(1.55, -10, 0) + [
-    R(1.6, -10, 6.2, -8.5), R(1.6, -5.6, 5.8, -4.4), R(1.6, -1.5, 6.2, 0),
-    ARCBAND(2.0, -7.4, 4.9, 2.6, 1.5, -90, 90),
-    ARCBAND(2.0, -2.8, 5.0, 2.8, 1.5, -90, 90)])
-_g("C", 7.8, [ARCBAND(4.2, -5.0, 3.8, 5.0, SW_, 55, 305),
-              R(5.6, -10, 7.6, -8.8), R(5.6, -1.2, 7.6, 0)])
-_g("D", 8.0, STEM(1.55, -10, 0) + [
-    R(1.6, -10, 6.0, -8.5), R(1.6, -1.5, 6.0, 0),
-    ARCBAND(2.0, -5.0, 5.6, 5.0, 1.6, -90, 90)])
-_g("E", 7.2, STEM(1.55, -10, 0) + [
-    R(1.6, -10, 7.2, -8.5), R(1.6, -5.7, 6.4, -4.3), R(1.6, -1.5, 7.2, 0)])
-_g("F", 6.8, STEM(1.55, -10, 0) + [
-    R(1.6, -10, 6.8, -8.5), R(1.6, -5.7, 6.0, -4.3)])
-_g("G", 8.2, [ARCBAND(4.3, -5.0, 3.9, 5.0, SW_, 55, 305),
-              R(5.6, -10, 7.6, -8.8), R(5.6, -1.2, 7.6, 0),
-              R(4.6, -5.8, 8.0, -4.4), R(6.7, -5.8, 8.0, 0)])
-_g("H", 8.0, STEM(1.55, -10, 0) + STEM(6.45, -10, 0) +
-   [R(2.4, -5.7, 5.6, -4.3)])
-_g("I", 3.6, STEM(1.8, -10, 0))
-_g("J", 6.0, STEM(4.6, -10, -1.0, sbot=False) + [
-    ARCBAND(3.6, -1.0, 2.8, 2.2, 1.6, 0, 180)])
-_g("K", 8.2, STEM(1.55, -10, 0) + [
-    TLINE(3.0, -4.6, 7.6, -10, SW_), TLINE(3.6, -4.6, 8.0, 0, SW_),
-    R(6.9, -0.9, 8.2, 0), R(6.7, -10, 8.0, -9.0)])
-_g("L", 6.8, STEM(1.55, -10, 0) + [R(1.6, -1.5, 6.8, 0)])
-_g("M", 10.6, STEM(1.55, -10, 0) + STEM(9.05, -10, 0) + [
-    TLINE(1.55, -10, 5.3, -3.4, 1.6), TLINE(9.05, -10, 5.3, -3.4, 1.6)])
-_g("N", 8.4, STEM(1.55, -10, 0) + STEM(6.85, -10, 0) + [
-    TLINE(2.4, -10, 6.0, 0, 1.6)])
-_g("O", 8.4, [ELL(4.2, -5.0, 4.2, 5.0), ELH(4.2, -5.0, 2.5, 3.3)])
-_g("P", 7.4, STEM(1.55, -10, 0) + [
-    R(1.6, -10, 6.0, -8.5), R(1.6, -5.6, 5.4, -4.4),
-    ARCBAND(2.0, -7.4, 4.8, 2.6, 1.5, -90, 90)])
-_g("Q", 8.4, [ELL(4.2, -5.0, 4.2, 5.0), ELH(4.2, -5.0, 2.5, 3.3),
-              TLINE(5.6, -1.6, 8.2, 1.2, 1.4)])
-_g("R", 7.8, STEM(1.55, -10, 0) + [
-    R(1.6, -10, 6.0, -8.5), R(1.6, -5.6, 5.4, -4.4),
-    ARCBAND(2.0, -7.4, 4.8, 2.6, 1.5, -90, 90),
-    TLINE(3.4, -4.8, 7.6, 0, 1.6)])
-# S: two stacked curves joined by a short middle sweep (down-right, the
-# opposite direction to a 2's long diagonal). No flat base, no long diagonal.
-_g("S", 7.8, [ARCBAND(3.9, -7.5, 3.5, 2.5, 1.6, 25, -205),
-              ARCBAND(3.9, -2.5, 3.5, 2.5, 1.6, -25, 205),
-              TLINE(0.9, -6.3, 7.0, -3.7, 1.6)])
-_g("T", 7.6, [R(0, -10, 7.6, -8.5)] + STEM(3.8, -9.2, 0, stop=False))
-_g("U", 8.0, STEM(1.55, -10, -0.6, sbot=False) + STEM(6.45, -10, -0.6, sbot=False) + [
-    ARCBAND(4.0, -1.0, 3.2, 2.2, 1.6, 0, 180)])
-_g("V", 8.4, [TLINE(0.9, -10, 4.2, 0, SW_), TLINE(7.5, -10, 4.2, 0, SW_),
-              R(0.1, -10, 1.9, -9.0), R(6.5, -10, 8.3, -9.0)])
-_g("W", 11.6, [TLINE(0.9, -10, 3.0, 0, 1.6), TLINE(5.8, -10, 3.0, 0, 1.6),
-               TLINE(5.8, -10, 8.6, 0, 1.6), TLINE(10.7, -10, 8.6, 0, 1.6)])
-_g("X", 8.2, [TLINE(0.8, -10, 7.4, 0, SW_), TLINE(7.4, -10, 0.8, 0, SW_),
-              R(0.1, -10, 1.7, -9.0), R(6.5, -10, 8.1, -9.0),
-              R(0.1, -1.0, 1.7, 0), R(6.5, -1.0, 8.1, 0)])
-_g("Y", 8.0, [TLINE(0.9, -10, 4.0, -4.2, SW_), TLINE(7.1, -10, 4.0, -4.2, SW_)] +
-   STEM(4.0, -4.6, 0, stop=False))
-_g("Z", 7.6, [R(0, -10, 7.6, -8.5), TLINE(7.0, -9.2, 0.6, -0.8, 1.6),
-              R(0, -1.5, 7.6, 0)])
-
-# ---- digits: 2 = curved hook at top ONLY + straight diagonal + flat base.
-# S and 2 are unmistakably different. 5 is not like S (flat top + stem).
-# 1 has a slanted tick and a base serif; 0 is narrower than O.
-_g("0", 7.2, [ELL(3.6, -5.0, 3.6, 5.0), ELH(3.6, -5.0, 2.0, 3.4)])
-_g("1", 5.0, [TLINE(1.6, -8.0, 3.6, -10, 1.6)] +
-   STEM(3.6, -10, 0, w=1.8, stop=False) + [R(1.2, -1.0, 5.0, 0)])
-_g("2", 7.6, [ARCBAND(3.8, -7.0, 3.4, 3.0, SW_, 180, 360),
-              R(0.1, -7.9, 1.4, -5.8),
-              TLINE(7.2, -7.0, 1.0, -0.8, SW_), R(0.6, -1.5, 7.4, 0)])
-_g("3", 7.6, [ARCBAND(2.2, -7.4, 4.6, 2.6, 1.6, -90, 90),
-              ARCBAND(2.2, -2.6, 4.8, 2.6, 1.6, -90, 90)])
-_g("4", 7.8, [TLINE(5.6, -10, 0.8, -2.6, 1.6), R(0.6, -3.6, 7.2, -2.2)] +
-   STEM(6.4, -10, 0, w=1.8, stop=False))
-_g("5", 7.6, [R(0.6, -10, 7.2, -8.5), R(0.6, -10, 2.3, -5.0),
-              ARCBAND(3.9, -2.6, 3.4, 2.6, 1.6, -90, 210)])
-_g("6", 7.6, [ELL(3.8, -2.7, 3.3, 2.7), ELH(3.8, -2.7, 1.8, 1.4),
-              TLINE(6.4, -9.9, 1.4, -2.8, 1.6), R(5.2, -10, 7.0, -8.6)])
-_g("7", 7.4, [R(0.4, -10, 7.4, -8.5), TLINE(6.8, -9.2, 2.2, 0, SW_)])
-_g("8", 7.8, [ELL(3.9, -7.4, 3.2, 2.6), ELH(3.9, -7.4, 1.7, 1.3),
-              ELL(3.9, -2.6, 3.5, 2.6), ELH(3.9, -2.6, 1.9, 1.3)])
-_g("9", 7.6, [ELL(3.8, -7.3, 3.3, 2.7), ELH(3.8, -7.3, 1.8, 1.4),
-              TLINE(1.2, -0.1, 6.6, -7.0, 1.6), R(0.8, -10, 2.6, -8.6)])
-
-# ---- lowercase (x-height 7, ascender -10, descender +3) ----
-_g("a", 7.0, [ELL(3.4, -3.5, 3.2, 3.5), ELH(3.4, -3.5, 1.7, 2.0),
-              R(5.9, -7.2, 7.0, 0), R(5.3, -7.4, 7.0, -6.4)])
-_g("b", 6.8, [R(0.7, -10, 2.4, 0), R(0.0, -10, 3.1, -9.0),
-              R(0.0, -1.0, 3.1, 0), ELL(4.2, -3.5, 2.8, 3.5),
-              ELH(4.2, -3.5, 1.4, 2.0)])
-_g("c", 6.6, [ARCBAND(3.5, -3.5, 3.1, 3.5, 1.5, 55, 305),
-              R(5.0, -7.0, 6.6, -6.0), R(5.0, -1.0, 6.6, 0)])
-_g("d", 6.8, [ELL(2.9, -3.5, 2.7, 3.5), ELH(2.9, -3.5, 1.3, 2.0),
-              R(5.2, -10, 6.8, 0), R(4.5, -10, 6.8, -9.0),
-              R(4.5, -1.0, 6.8, 0)])
-_g("e", 6.6, [ELL(3.3, -3.5, 3.1, 3.5), ELH(3.3, -3.8, 1.7, 1.9),
-              R(0.2, -4.3, 6.4, -2.9)])
-_g("f", 5.2, [R(1.6, -10, 3.2, 0),
-              ARCBAND(2.4, -8.2, 2.2, 1.8, 1.5, 180, 360),
-              R(0.6, -6.6, 5.2, -5.4)])
-_g("g", 7.0, [ELL(3.4, -3.5, 3.2, 3.5), ELH(3.4, -3.5, 1.7, 2.0),
-              R(5.9, -7.0, 7.0, -0.5), R(5.6, -7.2, 7.0, -6.2),
-              ARCBAND(3.6, 0.0, 3.0, 2.8, 1.5, -10, 190)])
-_g("h", 7.0, [R(0.7, -10, 2.4, 0), R(0.0, -10, 3.1, -9.0),
-              R(0.0, -1.0, 3.1, 0),
-              ARCBAND(4.4, -3.0, 2.6, 4.0, 1.5, 180, 360),
-              R(5.6, -6.4, 7.0, 0), R(5.0, -1.0, 7.0, 0)])
-_g("i", 3.0, [R(0.9, -9.6, 2.1, -8.4), R(0.7, -7.0, 2.3, 0),
-              R(0.1, -0.9, 2.9, 0)])
-_g("j", 3.4, [R(1.1, -9.6, 2.3, -8.4), R(1.1, -7.0, 2.5, -0.6),
-              ARCBAND(1.8, -0.4, 1.6, 2.0, 1.4, 0, 160)])
-_g("k", 7.0, [R(0.7, -10, 2.4, 0), R(0.0, -10, 3.1, -9.0),
-              R(0.0, -1.0, 3.1, 0), TLINE(3.0, -3.6, 6.4, -7.0, 1.5),
-              TLINE(3.6, -3.6, 6.8, 0, 1.5)])
-_g("l", 3.2, [R(0.7, -10, 2.3, 0), R(0.1, -0.9, 3.1, 0)])
-_g("m", 10.6, [R(0.7, -7, 2.4, 0), R(0.0, -7, 3.1, -6.0),
-               R(0.0, -1.0, 3.1, 0),
-               ARCBAND(4.5, -3.0, 2.5, 4.0, 1.5, 180, 360),
-               R(5.9, -6.4, 7.3, 0), R(5.3, -1.0, 7.3, 0),
-               ARCBAND(8.3, -3.0, 2.3, 4.0, 1.5, 180, 360),
-               R(9.3, -6.4, 10.6, 0), R(9.3, -1.0, 10.6, 0)])
-_g("n", 7.0, [R(0.7, -7, 2.4, 0), R(0.0, -7, 3.1, -6.0),
-              R(0.0, -1.0, 3.1, 0),
-              ARCBAND(4.4, -3.0, 2.6, 4.0, 1.5, 180, 360),
-              R(5.6, -6.4, 7.0, 0), R(5.0, -1.0, 7.0, 0)])
-_g("o", 6.8, [ELL(3.4, -3.5, 3.2, 3.5), ELH(3.4, -3.5, 1.7, 2.0)])
-_g("p", 6.8, [R(0.7, -7, 2.4, 3.2), R(0.0, -7, 3.1, -6.0),
-              R(0.1, 2.3, 2.9, 3.2), ELL(4.2, -3.5, 2.8, 3.5),
-              ELH(4.2, -3.5, 1.4, 2.0)])
-_g("q", 6.8, [ELL(2.9, -3.5, 2.7, 3.5), ELH(2.9, -3.5, 1.3, 2.0),
-              R(5.2, -7, 6.8, 3.2), R(4.5, -7, 6.8, -6.0),
-              R(5.0, 2.3, 6.8, 3.2)])
-_g("r", 4.6, [R(0.7, -7, 2.4, 0), R(0.0, -7, 3.1, -6.0),
-              R(0.0, -1.0, 3.1, 0),
-              ARCBAND(2.4, -4.6, 2.2, 2.4, 1.5, 180, 330)])
-_g("s", 6.4, [ARCBAND(3.2, -5.3, 2.9, 1.9, 1.4, 25, -205),
-              ARCBAND(3.2, -1.8, 2.9, 1.9, 1.4, -25, 205),
-              TLINE(0.7, -4.4, 5.7, -2.7, 1.4)])
-_g("t", 4.6, [R(1.3, -9, 2.9, 0), R(0.2, -5.6, 4.6, -4.4),
-              R(1.3, -1.0, 4.2, 0)])
-_g("u", 7.0, [R(0.7, -7, 2.3, -0.8), R(0.0, -7, 3.0, -6.0),
-              ARCBAND(3.9, -1.2, 2.4, 2.0, 1.5, 0, 180),
-              R(5.6, -7, 7.0, 0), R(5.0, -1.0, 7.0, 0)])
-_g("v", 7.2, [TLINE(0.7, -7, 3.6, 0, 1.5), TLINE(6.5, -7, 3.6, 0, 1.5)])
-_g("w", 10.0, [TLINE(0.6, -7, 2.6, 0, 1.4), TLINE(5.0, -7, 2.6, 0, 1.4),
-               TLINE(5.0, -7, 7.4, 0, 1.4), TLINE(9.4, -7, 7.4, 0, 1.4)])
-_g("x", 6.8, [TLINE(0.7, -7, 6.1, 0, 1.5), TLINE(6.1, -7, 0.7, 0, 1.5)])
-_g("y", 7.0, [TLINE(0.7, -7, 3.5, -1.6, 1.5), TLINE(6.3, -7, 3.5, -1.6, 1.5),
-              TLINE(3.5, -1.6, 1.6, 3.0, 1.5)])
-_g("z", 6.4, [R(0.4, -7, 6.4, -5.7), TLINE(5.9, -6.3, 0.9, -0.7, 1.4),
-              R(0.4, -1.3, 6.4, 0)])
-
-# ---- punctuation ----
-_g(".", 3.0, [ELL(1.5, -0.6, 0.8, 0.7)])
-_g(",", 3.0, [ELL(1.5, -0.6, 0.8, 0.7), TLINE(1.9, -0.2, 0.9, 2.2, 1.1)])
-_g(":", 3.0, [ELL(1.5, -7.6, 0.8, 0.8), ELL(1.5, -0.6, 0.8, 0.8)])
-_g(";", 3.0, [ELL(1.5, -7.6, 0.8, 0.8), ELL(1.5, -0.6, 0.8, 0.7),
-              TLINE(1.9, -0.2, 0.9, 2.2, 1.1)])
-_g("!", 3.2, [R(1.0, -10, 2.2, -3.0), ELL(1.6, -1.0, 0.8, 0.9)])
-_g("?", 6.4, [ARCBAND(3.2, -7.4, 2.8, 2.6, 1.5, 150, 390),
-              TLINE(5.6, -6.1, 3.4, -3.4, 1.5), R(2.6, -3.6, 3.8, -2.4),
-              ELL(3.2, -1.0, 0.8, 0.9)])
-_g("'", 2.6, [TLINE(1.6, -10, 0.9, -6.8, 1.3)])
-_g("\u2019", 2.6, [TLINE(1.6, -10, 0.9, -6.8, 1.3)])
-_g('"', 5.0, [TLINE(1.6, -10, 0.9, -6.8, 1.3),
-              TLINE(4.2, -10, 3.5, -6.8, 1.3)])
-_g("-", 4.0, [R(0.4, -4.6, 3.6, -3.4)])
-_g("\u2013", 6.0, [R(0.4, -4.6, 5.6, -3.4)])
-_g("\u2014", 8.0, [R(0.4, -4.6, 7.6, -3.4)])
-_g("\u2022", 5.0, [ELL(2.5, -5.0, 1.7, 1.7)])
-_g("(", 4.0, [ARCBAND(4.6, -5.0, 3.4, 5.0, 1.4, 110, 250)])
-_g(")", 4.0, [ARCBAND(-0.6, -5.0, 3.4, 5.0, 1.4, -70, 70)])
-_g("$", 7.6, [ARCBAND(3.9, -7.5, 3.5, 2.5, 1.6, 25, -205),
-              ARCBAND(3.9, -2.5, 3.5, 2.5, 1.6, -25, 205),
-              TLINE(0.9, -6.3, 7.0, -3.7, 1.6), R(3.4, -10.6, 4.2, 0.6)])
-_g("%", 10.0, [ELL(2.6, -8.0, 2.2, 2.2), ELH(2.6, -8.0, 1.0, 1.0),
-               ELL(7.4, -2.0, 2.2, 2.2), ELH(7.4, -2.0, 1.0, 1.0),
-               TLINE(8.6, -10, 1.4, 0, 1.4)])
-_g("&", 8.0, [ELL(3.6, -7.2, 2.4, 2.4), ELH(3.6, -7.2, 1.2, 1.2),
-              TLINE(5.6, -5.2, 1.2, 0, 1.5),
-              ARCBAND(4.0, -2.4, 3.0, 2.4, 1.5, -40, 200)])
-_g("/", 5.0, [TLINE(1.0, 0.5, 4.0, -10.5, 1.5)])
-_g("+", 7.0, [R(0.8, -6.6, 6.2, -3.4), R(2.8, -8.6, 4.2, -1.4)])
-_g("=", 7.0, [R(0.8, -7.2, 6.2, -5.8), R(0.8, -4.2, 6.2, -2.8)])
-_g("#", 8.0, [R(2.2, -10, 3.4, 0), R(5.0, -10, 6.2, 0),
-              R(0.6, -7.6, 7.4, -6.2), R(0.6, -3.8, 7.4, -2.4)])
-_g("*", 6.0, [R(2.5, -10, 3.5, -1.0), TLINE(0.4, -8.6, 5.6, -2.4, 1.2),
-              TLINE(5.6, -8.6, 0.4, -2.4, 1.2)])
-_g(" ", 0.0, [])
+def _half_bowl(x, cy, rx, ry, t, y0, y1):
+    """Right half of a bowl against a stem at x: outline + counter."""
+    t = max(20, min(t, rx - 25, ry - 25))
+    out = [(x, y1)] + _arc(x, cy, rx, ry, 90, -90, 22) + [(x, y0)]
+    cnt = [(x + t, y1 - t)] + _arc(x, cy, rx - t, ry - t, 90, -90, 22) \
+        + [(x + t, y0 + t)]
+    return out, cnt
 
 
-def glyph_advance(ch):
-    """Advance in font units: ink width + the ONE fixed tracking."""
-    if ch == " ":
-        return SPACE_U
-    g = GLYPHS.get(ch)
-    if g is None:
-        return 6.0 + TRACK_U
-    return g[0] + TRACK_U
+def _glyph(ch, P):
+    """Return (outlines, counters, advance) for ch in style P."""
+    S = P.sw
+    Hh = P.hw
+    Rw = P.rw
+    o = []
+    c = []
+    if ch == "A":
+        o += [_diag(70, 0, 360, CAP, S), _diag(650, 0, 360, CAP, S)]
+        o += _bar(185, 545, 235, Hh)
+        o += [_R(28, 0, 112, P.sh), _R(608, 0, 692, P.sh)]
+        return o, c, 720
+    if ch == "B":
+        o += _stem(70, S, 0, CAP, P)
+        ob, cb = _half_bowl(70 + S, 480, 205, 220, Rw, 265, CAP)
+        o.append(ob)
+        c.append(cb)
+        ob, cb = _half_bowl(70 + S, 235, 225, 235, Rw, 0, 265)
+        o.append(ob)
+        c.append(cb)
+        return o, c, 660
+    if ch == "C":
+        o.append(_band(340, 350, 300, 350, Rw, 52, 308))
+        return o, c, 660
+    if ch == "D":
+        o += _stem(70, S, 0, CAP, P)
+        ob, cb = _half_bowl(70 + S, 350, 270, 350, Rw, 0, CAP)
+        o.append(ob)
+        c.append(cb)
+        return o, c, 720
+    if ch == "E":
+        o += _stem(70, S, 0, CAP, P)
+        o += _bar(70, 600, CAP - Hh, Hh)
+        o += _bar(70, 520, 325, Hh)
+        o += _bar(70, 620, 0, Hh)
+        return o, c, 600
+    if ch == "F":
+        o += _stem(70, S, 0, CAP, P)
+        o += _bar(70, 580, CAP - Hh, Hh)
+        o += _bar(70, 500, 325, Hh)
+        return o, c, 560
+    if ch == "G":
+        o.append(_band(360, 350, 300, 350, Rw, -48, 228))
+        o += _bar(360, 640, 300, Hh)
+        o += [_R(640 - S, 300, 640, 500)]
+        return o, c, 720
+    if ch == "H":
+        o += _stem(70, S, 0, CAP, P)
+        o += _stem(650 - S, S, 0, CAP, P)
+        o += _bar(70, 650, 320, Hh)
+        return o, c, 720
+    if ch == "I":
+        o += _stem(110, S, 0, CAP, P, top=False, bot=False)
+        o += _bar(40, 260, CAP - Hh, Hh)
+        o += _bar(40, 260, 0, Hh)
+        return o, c, 300
+    if ch == "J":
+        o += _stem(330, S, 150, CAP, P, top=True, bot=False)
+        o += _bar(240, 500, CAP - Hh, Hh)
+        o.append(_band(240, 150, 150, 150, Rw, 180, 270))
+        o += [_R(90, 60, 90 + S, 150)]
+        return o, c, 520
+    if ch == "K":
+        o += _stem(70, S, 0, CAP, P)
+        o.append(_diag(150, 360, 590, CAP, Hh))
+        o.append(_diag(180, 330, 620, 0, S))
+        return o, c, 660
+    if ch == "L":
+        o += _stem(70, S, 0, CAP, P)
+        o += _bar(70, 600, 0, Hh)
+        return o, c, 560
+    if ch == "M":
+        o += _stem(70, S, 0, CAP, P)
+        o += _stem(760 - S, S, 0, CAP, P)
+        o.append(_diag(70 + S, CAP, 415, 0, Hh))
+        o.append(_diag(760 - S, CAP, 415, 0, Hh))
+        return o, c, 830
+    if ch == "N":
+        o += _stem(70, S, 0, CAP, P)
+        o += _stem(650 - S, S, 0, CAP, P)
+        o.append(_diag(70 + S, CAP, 650 - S, 0, Hh))
+        return o, c, 720
+    if ch == "O":
+        ob, cb = _ring(360, 350, 290, 350, Rw)
+        o.append(ob)
+        c.append(cb)
+        return o, c, 720
+    if ch == "P":
+        o += _stem(70, S, 0, CAP, P)
+        ob, cb = _half_bowl(70 + S, 480, 205, 220, Rw, 265, CAP)
+        o.append(ob)
+        c.append(cb)
+        return o, c, 660
+    if ch == "Q":
+        ob, cb = _ring(350, 350, 280, 350, Rw)
+        o.append(ob)
+        c.append(cb)
+        o.append(_diag(500, 200, 680, -30, Hh))
+        return o, c, 720
+    if ch == "R":
+        o += _stem(70, S, 0, CAP, P)
+        ob, cb = _half_bowl(70 + S, 480, 205, 220, Rw, 265, CAP)
+        o.append(ob)
+        c.append(cb)
+        o.append(_diag(300, 300, 620, 0, S))
+        return o, c, 660
+    if ch == "S":
+        o.append(_band(330, 490, 185, 210, Rw, 25, 235))
+        o.append(_band(330, 210, 185, 210, Rw, 205, 415))
+        return o, c, 600
+    if ch == "T":
+        o += _bar(30, 590, CAP - Hh, Hh)
+        o += _stem(310 - S / 2, S, 0, CAP, P, top=False, bot=True)
+        return o, c, 620
+    if ch == "U":
+        o += _stem(70, S, 150, CAP, P, top=True, bot=False)
+        o += _stem(650 - S, S, 150, CAP, P, top=True, bot=False)
+        o.append(_band(360, 150, 290, 150, Rw, 180, 360))
+        return o, c, 720
+    if ch == "V":
+        o.append(_diag(70, CAP, 360, 0, S))
+        o.append(_diag(650, CAP, 360, 0, S))
+        return o, c, 660
+    if ch == "W":
+        o.append(_diag(60, CAP, 240, 0, S))
+        o.append(_diag(240, 0, 470, CAP, S))
+        o.append(_diag(470, CAP, 700, 0, S))
+        o.append(_diag(700, 0, 880, CAP, S))
+        return o, c, 940
+    if ch == "X":
+        o.append(_diag(70, CAP, 590, 0, S))
+        o.append(_diag(590, CAP, 70, 0, S))
+        return o, c, 660
+    if ch == "Y":
+        o.append(_diag(60, CAP, 300, 320, S))
+        o.append(_diag(540, CAP, 300, 320, S))
+        o += _stem(300 - S / 2, S, 0, 320, P, top=False, bot=True)
+        return o, c, 600
+    if ch == "Z":
+        o += _bar(60, 600, CAP - Hh, Hh)
+        o += _bar(60, 600, 0, Hh)
+        o.append(_diag(590, CAP - Hh, 70, Hh, Hh))
+        return o, c, 600
+    return None
 
 
-def check_glyphs():
-    """Verify every glyph's ink stays inside [0, width]; report drift."""
-    bad = []
-    for ch, (w, contours) in sorted(GLYPHS.items()):
-        for pts in contours:
-            xs = [p[0] for p in pts]
-            ys = [p[1] for p in pts]
-            if min(xs) < -0.6 or max(xs) > w + 0.6 or min(ys) < -11.2 \
-                    or max(ys) > 3.6:
-                bad.append((ch, round(min(xs), 2), round(max(xs), 2), w,
-                            round(min(ys), 2), round(max(ys), 2)))
-    return bad
+def _arch_pair(x_l, x_r, P):
+    """A lowercase arch between two stems: outlines + counter.
 
-# ---------------------------------------------------------------- text
-def text_width(text, cap):
-    """Width in final px, using exactly the fixed advances."""
-    unit = cap / 10.0
-    return sum(glyph_advance(ch) for ch in text) * unit
+    x_l is the left stem's right edge, x_r the right stem's left edge.
+    Top of the arch is the x-height, feet at the baseline.
+    """
+    Rw = P.rw
+    Hh = P.hw
+    cx = (x_l + x_r) / 2.0
+    rx = (x_r - x_l) / 2.0
+    outs = [_band(cx, 235, rx, 235, Rw, 0, 90),
+            _R(x_l, XH - Hh, cx, XH)]
+    cnt = ([(x_l, 0), (x_l, XH - Hh), (cx, XH - Hh)]
+           + _arc(cx, 235, max(15, rx - Rw), max(15, 235 - Rw), 90, 0, 14)
+           + [(x_r, 235), (x_r, 0)])
+    return outs, cnt
 
 
-def draw_text(cv, x, baseline, cap, col, text, bold=False):
-    """Draw text; pen advances by the fixed per-glyph advance only.
-    Returns the x position after the last glyph."""
-    unit = cap / 10.0
-    pen = x
-    offs = [(0.0, 0.0), (0.5, 0.0)] if bold else [(0.0, 0.0)]
-    for ch in text:
-        if ch == " ":
-            pen += SPACE_U * unit
+def _glyph_lower(ch, P):
+    S = P.sw
+    Hh = P.hw
+    Rw = P.rw
+    o = []
+    c = []
+    if ch == "a":
+        ob, cb = _ring(230, 235, 170, 235, Rw)
+        o.append(ob)
+        c.append(cb)
+        o += _stem(370, S, 0, XH, P, top=False, bot=True)
+        o += _bar(200, 370 + S, XH - Hh, Hh)
+        return o, c, 440
+    if ch == "b":
+        o += _stem(70, S, 0, CAP, P)
+        ob, cb = _half_bowl(70 + S, 235, 180, 235, Rw, 0, XH)
+        o.append(ob)
+        c.append(cb)
+        return o, c, 500
+    if ch == "c":
+        o.append(_band(230, 235, 180, 235, Rw, 50, 310))
+        return o, c, 440
+    if ch == "d":
+        ob, cb = _ring(240, 235, 180, 235, Rw)
+        o.append(ob)
+        c.append(cb)
+        o += _stem(380, S, 0, CAP, P)
+        return o, c, 500
+    if ch == "e":
+        ob, cb = _ring(230, 235, 175, 235, Rw)
+        o.append(ob)
+        o += _bar(70, 400, 235, Hh)
+        erx = max(25, 175 - Rw)
+        ery = max(25, 235 - Rw)
+        # upper eye, chord just above the bar so the bar survives
+        c.append(_arc(230, 235, erx, ery, 30, 150, 18))
+        # lower bowl, chord on the bar's bottom edge
+        c.append(_arc(230, 235, erx, ery, 180, 360, 18))
+        return o, c, 440
+    if ch == "f":
+        o += _stem(100, S, 0, CAP, P, top=False, bot=True)
+        o.append(_band(190, 610, 110, 110, Rw, 0, 90))
+        o += _bar(60, 330, XH - Hh, Hh)
+        return o, c, 330
+    if ch == "g":
+        ob, cb = _ring(240, 235, 170, 235, Rw)
+        o.append(ob)
+        c.append(cb)
+        o += _stem(380, S, DESC, XH, P, top=False, bot=False)
+        ob, cb = _ring(250, -115, 140, 115, Rw)
+        o.append(ob)
+        c.append(cb)
+        o += _bar(210, 380 + S, XH - Hh, Hh)
+        return o, c, 500
+    if ch == "h":
+        o += _stem(70, S, 0, CAP, P)
+        ao, ac = _arch_pair(70 + S, 330, P)
+        o += ao
+        c.append(ac)
+        o += _stem(330, S, 0, XH, P, top=False, bot=True)
+        return o, c, 500
+    if ch == "i":
+        o += _stem(110, S, 0, XH, P, top=False, bot=True)
+        o.append(_arc(165, 590, 55, 55, 0, 360, 14))
+        return o, c, 278
+    if ch == "j":
+        o += _stem(110, S, -120, XH, P, top=False, bot=False)
+        o.append(_band(165, -120, 110, 110, Rw, 180, 270))
+        o.append(_arc(165, 590, 55, 55, 0, 360, 14))
+        return o, c, 278
+    if ch == "k":
+        o += _stem(70, S, 0, CAP, P)
+        o.append(_diag(170, 280, 440, XH, Hh))
+        o.append(_diag(200, 250, 460, 0, S))
+        return o, c, 500
+    if ch == "l":
+        o += _stem(110, S, 0, CAP, P)
+        return o, c, 278
+    if ch == "m":
+        o += _stem(70, S, 0, CAP, P)
+        ao, ac = _arch_pair(70 + S, 330, P)
+        o += ao
+        c.append(ac)
+        o += _stem(330, S, 0, XH, P, top=False, bot=True)
+        ao, ac = _arch_pair(330 + S, 590, P)
+        o += ao
+        c.append(ac)
+        o += _stem(590, S, 0, XH, P, top=False, bot=True)
+        return o, c, 780
+    if ch == "n":
+        o += _stem(70, S, 0, CAP, P)
+        ao, ac = _arch_pair(70 + S, 330, P)
+        o += ao
+        c.append(ac)
+        o += _stem(330, S, 0, XH, P, top=False, bot=True)
+        return o, c, 500
+    if ch == "o":
+        ob, cb = _ring(250, 235, 180, 235, Rw)
+        o.append(ob)
+        c.append(cb)
+        return o, c, 500
+    if ch == "p":
+        o += _stem(70, S, DESC, XH, P, top=False, bot=False)
+        ob, cb = _half_bowl(70 + S, 235, 180, 235, Rw, 0, XH)
+        o.append(ob)
+        c.append(cb)
+        return o, c, 500
+    if ch == "q":
+        ob, cb = _ring(250, 235, 180, 235, Rw)
+        o.append(ob)
+        c.append(cb)
+        o += _stem(380, S, DESC, XH, P, top=False, bot=False)
+        return o, c, 500
+    if ch == "r":
+        o += _stem(70, S, 0, CAP, P)
+        o.append(_band(210, 235, 150, 235, max(Rw, 78), 0, 90))
+        o += _bar(70 + S, 210, XH - Hh, Hh)
+        return o, c, 400
+    if ch == "s":
+        o.append(_band(200, 350, 140, 120, Rw, 25, 235))
+        o.append(_band(200, 120, 140, 120, Rw, 205, 415))
+        return o, c, 394
+    if ch == "t":
+        o += _stem(100, S, 0, 640, P, top=False, bot=False)
+        o += _bar(40, 280, XH - Hh, Hh)
+        o.append(_band(190, 0, 90, 90, Rw, 180, 270))
+        return o, c, 278
+    if ch == "u":
+        o += _stem(70, S, 0, XH, P, top=True, bot=False)
+        o += _stem(330, S, 0, XH, P, top=True, bot=False)
+        o.append(_band(200, 235, 130, 235, Rw, 180, 360))
+        cnt = ([(70 + S, XH), (330, XH), (330, 235)]
+               + _arc(200, 235, max(15, 130 - Rw), max(15, 235 - Rw), 0, 180, 18)
+               + [(70 + S, 235)])
+        c.append(cnt)
+        return o, c, 500
+    if ch == "v":
+        o.append(_diag(60, XH, 250, 0, S))
+        o.append(_diag(440, XH, 250, 0, S))
+        return o, c, 500
+    if ch == "w":
+        o.append(_diag(50, XH, 190, 0, S))
+        o.append(_diag(190, 0, 360, XH, S))
+        o.append(_diag(360, XH, 530, 0, S))
+        o.append(_diag(530, 0, 670, XH, S))
+        return o, c, 720
+    if ch == "x":
+        o.append(_diag(70, XH, 430, 0, S))
+        o.append(_diag(430, XH, 70, 0, S))
+        return o, c, 500
+    if ch == "y":
+        o.append(_diag(60, XH, 250, 120, S))
+        o.append(_diag(440, XH, 250, 120, S))
+        o.append(_diag(250, 120, 150, DESC, Hh))
+        return o, c, 500
+    if ch == "z":
+        o += _bar(60, 440, XH - Hh, Hh)
+        o += _bar(60, 440, 0, Hh)
+        o.append(_diag(430, XH - Hh, 70, Hh, Hh))
+        return o, c, 440
+    if ch == "0":
+        ob, cb = _ring(250, 350, 190, 350, Rw)
+        o.append(ob)
+        c.append(cb)
+        return o, c, 500
+    if ch == "1":
+        o += _stem(270, S, 0, CAP, P, top=False, bot=False)
+        o.append(_diag(270, CAP, 120, 560, Hh))
+        o += _bar(140, 400, 0, Hh)
+        return o, c, 500
+    if ch == "2":
+        o.append(_band(250, 480, 200, 220, Rw, 0, 180))
+        o.append(_diag(450, 480, 80, 0, Hh))
+        o += _bar(60, 450, 0, Hh)
+        return o, c, 500
+    if ch == "3":
+        o.append(_band(250, 500, 170, 200, Rw, -90, 90))
+        o.append(_band(250, 200, 190, 200, Rw, -90, 90))
+        o += _bar(90, 250, CAP - Hh, Hh)
+        return o, c, 500
+    if ch == "4":
+        o.append(_diag(360, CAP, 120, 120, Hh))
+        o += _bar(60, 420, 120, Hh)
+        o += _stem(330, S, 0, CAP, P, top=False, bot=False)
+        return o, c, 500
+    if ch == "5":
+        o += _bar(80, 440, CAP - Hh, Hh)
+        o += _stem(80, S, 430, CAP, P, top=False, bot=False)
+        o.append(_band(260, 215, 185, 215, Rw, 180, 360))
+        o += [_R(445 - S, 215, 445, 430)]
+        return o, c, 500
+    if ch == "6":
+        ob, cb = _ring(250, 210, 190, 210, Rw)
+        o.append(ob)
+        c.append(cb)
+        o.append(_band(250, 350, 190, 350, Rw, 90, 180))
+        return o, c, 500
+    if ch == "7":
+        o += _bar(60, 440, CAP - Hh, Hh)
+        o.append(_diag(440, CAP, 180, 0, Hh))
+        return o, c, 500
+    if ch == "8":
+        # Two stacked bowls. The counters are clipped flat at the waist
+        # (y=395 / y=305) so neither counter eats the other bowl's stroke.
+        ob, cb = _ring(250, 490, 160, 210, Rw)
+        o.append(ob)
+        c.append(_arc(250, 490, max(25, 160 - Rw), 110, 300.2, 599.8, 24))
+        ob, cb = _ring(250, 210, 190, 210, Rw)
+        o.append(ob)
+        c.append(_arc(250, 210, max(25, 190 - Rw), 110, 120.2, 419.8, 24))
+        return o, c, 500
+    if ch == "9":
+        ob, cb = _ring(250, 490, 190, 210, Rw)
+        o.append(ob)
+        c.append(cb)
+        o += _stem(380, S, 0, 490, P, top=False, bot=True)
+        return o, c, 500
+    if ch == ".":
+        o.append(_arc(165, 55, 55, 55, 0, 360, 14))
+        return o, c, 278
+    if ch == ",":
+        o.append(_arc(165, 55, 55, 55, 0, 360, 14))
+        o.append(_diag(165, 55, 80, -140, Hh))
+        return o, c, 278
+    if ch == ":":
+        o.append(_arc(165, 55, 55, 55, 0, 360, 14))
+        o.append(_arc(165, 400, 55, 55, 0, 360, 14))
+        return o, c, 278
+    if ch == ";":
+        o.append(_arc(165, 400, 55, 55, 0, 360, 14))
+        o.append(_arc(165, 55, 55, 55, 0, 360, 14))
+        o.append(_diag(165, 55, 80, -140, Hh))
+        return o, c, 278
+    if ch in ("'", "\u2019", "\u2018"):
+        o.append([(180, CAP), (240, CAP), (220, 580), (260, 500),
+                  (200, 500), (170, 590)])
+        return o, c, 278
+    if ch in ('"', "\u201c", "\u201d"):
+        o.append([(120, CAP), (180, CAP), (160, 580), (200, 500),
+                  (140, 500), (110, 590)])
+        o.append([(300, CAP), (360, CAP), (340, 580), (380, 500),
+                  (320, 500), (290, 590)])
+        return o, c, 500
+    if ch == "-":
+        o += _bar(60, 360, 280, Hh)
+        return o, c, 420
+    if ch == "\u2013":
+        o += _bar(40, 460, 280, Hh)
+        return o, c, 500
+    if ch == "\u2014":
+        o += _bar(20, 580, 280, Hh)
+        return o, c, 600
+    if ch == "\u2022":
+        o.append(_arc(250, 350, 110, 110, 0, 360, 18))
+        return o, c, 500
+    if ch == "\u00b7":
+        o.append(_arc(250, 350, 70, 70, 0, 360, 12))
+        return o, c, 300
+    if ch == "(":
+        o.append(_band(420, 350, 200, 380, Rw, 110, 250))
+        return o, c, 333
+    if ch == ")":
+        o.append(_band(-80, 350, 200, 380, Rw, -70, 70))
+        return o, c, 333
+    if ch == "%":
+        o.append(_arc(350, 520, 90, 90, 0, 360, 16))
+        o.append(_arc(150, 180, 90, 90, 0, 360, 16))
+        o.append(_diag(420, CAP, 80, 0, Hh))
+        return o, c, 778
+    if ch == "$":
+        o.append(_band(250, 480, 160, 180, Rw, 25, 235))
+        o.append(_band(250, 220, 160, 180, Rw, 205, 415))
+        o += [_R(230, -40, 230 + Hh, 740)]
+        return o, c, 556
+    if ch == "/":
+        o.append(_diag(350, CAP, 150, 0, Hh))
+        return o, c, 500
+    if ch == "!":
+        o += _stem(210, S, 250, CAP, P, top=False, bot=False)
+        o.append(_arc(265, 80, 60, 60, 0, 360, 14))
+        return o, c, 333
+    if ch == "?":
+        o.append(_band(250, 520, 170, 180, Rw, -30, 240))
+        o += _stem(230, S, 180, 330, P, top=False, bot=False)
+        o.append(_arc(265, 80, 60, 60, 0, 360, 14))
+        return o, c, 500
+    return None
+
+
+_glyph_upper = _glyph
+
+
+def _glyph(ch, P):
+    g = _glyph_upper(ch, P)
+    if g is not None:
+        return g
+    g = _glyph_lower(ch, P)
+    if g is not None:
+        return g
+    return ([], [], SPACE_ADV)
+
+# ------------------------------------------------------------- text rendering
+# Glyphs are rasterised into small grayscale masks at 3x supersampling,
+# downsampled for anti-aliasing, cached per (char, style, size), then
+# alpha-blended onto the page. Counters are knocked out of the mask, so
+# bowls stay open on any background colour.
+SS = 3
+
+
+def _mask_fill(m, mw, mh, pts, val):
+    n = len(pts)
+    if n < 3:
+        return
+    ys = [p[1] for p in pts]
+    ymin = int(math.floor(min(ys)))
+    ymax = int(math.ceil(max(ys)))
+    if ymax < 0 or ymin >= mh:
+        return
+    ymin = max(0, ymin)
+    ymax = min(mh - 1, ymax)
+    edges = []
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        if y0 != y1:
+            edges.append((x0, y0, x1, y1))
+    if not edges:
+        return
+    for y in range(ymin, ymax + 1):
+        yc = y + 0.5
+        xs = []
+        for x0, y0, x1, y1 in edges:
+            if (y0 <= yc < y1) or (y1 <= yc < y0):
+                xs.append(x0 + (yc - y0) * (x1 - x0) / (y1 - y0))
+        if len(xs) < 2:
             continue
-        g = GLYPHS.get(ch)
-        if g is None:
-            pen += glyph_advance(ch) * unit
-            continue
-        w, contours = g
-        for (ox, oy) in offs:
-            cv.polys([[(pen + (px + ox) * unit, baseline + (py + oy) * unit)
-                       for (px, py) in pts] for pts in contours], col)
-        pen += (w + TRACK_U) * unit
-    return pen
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            xa = int(math.ceil(xs[k]))
+            xb = int(math.floor(xs[k + 1]))
+            if xb < xa:
+                continue
+            if xa < 0:
+                xa = 0
+            if xb >= mw:
+                xb = mw - 1
+            if xb >= xa:
+                b = y * mw + xa
+                m[b:b + xb - xa + 1] = bytes([val]) * (xb - xa + 1)
 
 
-def draw_centered(cv, cx, baseline, cap, col, text, bold=False):
-    draw_text(cv, cx - text_width(text, cap) / 2.0, baseline, cap, col,
-              text, bold=bold)
+def _raster_glyph(outlines, counters, scale):
+    """Rasterise one glyph at 3x into a 1x mask.
+
+    Returns (sparse, mw, mh, left, top): sparse is a list of
+    (x, y, value) pixels; left/top are the offsets of mask pixel (0,0)
+    from the glyph origin / baseline, in 1x pixels.
+    """
+    allpts = [p for poly in outlines for p in poly]
+    allpts += [p for poly in counters for p in poly]
+    if not allpts:
+        return None
+    minx = min(p[0] for p in allpts)
+    maxx = max(p[0] for p in allpts)
+    miny = min(p[1] for p in allpts)
+    maxy = max(p[1] for p in allpts)
+    pad = 1
+    mw3 = int(math.ceil((maxx - minx) * scale)) + 2 * pad
+    mh3 = int(math.ceil((maxy - miny) * scale)) + 2 * pad
+    if mw3 <= 0 or mh3 <= 0:
+        return None
+    m = bytearray(mw3 * mh3)
+
+    def xf(pts):
+        return [((x - minx) * scale + pad, (maxy - y) * scale + pad)
+                for (x, y) in pts]
+
+    for poly in outlines:
+        _mask_fill(m, mw3, mh3, xf(poly), 255)
+    for poly in counters:
+        _mask_fill(m, mw3, mh3, xf(poly), 0)
+    mw = mw3 // SS
+    mh = mh3 // SS
+    if mw <= 0 or mh <= 0:
+        return None
+    half = (SS * SS) // 2
+    sparse = []
+    for yy in range(mh):
+        for xx in range(mw):
+            s = 0
+            for dy in range(SS):
+                base = (yy * SS + dy) * mw3 + xx * SS
+                for dx in range(SS):
+                    s += m[base + dx]
+            v = (s + half) // (SS * SS)
+            if v:
+                sparse.append((xx, yy, v))
+    left = minx * (scale / SS) - pad / float(SS)
+    top = -maxy * (scale / SS) - pad / float(SS)
+    return sparse, mw, mh, left, top
 
 
-def fit_cap(text, max_cap, max_w, min_cap=4.0):
-    """Largest cap height (<= max_cap) that fits max_w, using fixed advances."""
-    cap = max_cap
-    while cap > min_cap and text_width(text, cap) > max_w:
-        cap -= 0.25
-    return cap
+_GLYPH_CACHE = {}
 
 
-def wrap(text, max_w, cap):
-    """Greedy word wrap; breaks ONLY at spaces, never inside a word."""
-    unit = cap / 10.0
+def _sprite(ch, style, size):
+    key = (ch, style.name, round(size, 1))
+    spr = _GLYPH_CACHE.get(key)
+    if spr is not None:
+        return spr
+    outlines, counters, adv = _glyph(ch, style)
+    if not outlines and not counters:
+        spr = (None, 0, 0, 0.0, 0.0, adv * size / 1000.0)
+    else:
+        scale = SS * size / 1000.0
+        r = _raster_glyph(outlines, counters, scale)
+        if r is None:
+            spr = (None, 0, 0, 0.0, 0.0, adv * size / 1000.0)
+        else:
+            sparse, mw, mh, left, top = r
+            spr = (sparse, mw, mh, left, top, adv * size / 1000.0)
+    _GLYPH_CACHE[key] = spr
+    return spr
+
+
+def _char_adv(ch, style, size):
+    if ch == " " or ch == "\u00a0":
+        return SPACE_ADV * size / 1000.0
+    return _sprite(ch, style, size)[5]
+
+
+def measure(text, style, size, tracking=0.0):
+    w = 0.0
+    n = len(text)
+    for i, ch in enumerate(text):
+        w += _char_adv(ch, style, size)
+        if tracking and i < n - 1:
+            w += tracking
+    return w
+
+
+def draw_text(x, y_base, text, style, size, color, tracking=0.0):
+    """Draw text with baseline at y_base (image coords, y down)."""
+    pen = float(x)
+    r, g, b = color
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch == " " or ch == "\u00a0":
+            pen += SPACE_ADV * size / 1000.0
+        else:
+            sparse, mw, mh, left, top, adv = _sprite(ch, style, size)
+            if sparse:
+                dx0 = int(round(pen + left))
+                dy0 = int(round(y_base + top))
+                for (xx, yy, v) in sparse:
+                    dx = dx0 + xx
+                    dy = dy0 + yy
+                    if 0 <= dx < W and 0 <= dy < H:
+                        j = (dy * W + dx) * 3
+                        iv = 255 - v
+                        FB[j] = (FB[j] * iv + r * v) // 255
+                        FB[j + 1] = (FB[j + 1] * iv + g * v) // 255
+                        FB[j + 2] = (FB[j + 2] * iv + b * v) // 255
+            pen += adv
+        if tracking and i < n - 1:
+            pen += tracking
+    return pen - x
+
+
+def wrap_text(text, style, size, maxw, tracking=0.0):
+    """Greedy word wrap. \\u00a0 joins words that must stay together."""
     words = text.split(" ")
-    lines, cur = [], ""
+    lines = []
+    cur = ""
     for wd in words:
         trial = wd if not cur else cur + " " + wd
-        if text_width(trial, cap) <= max_w or not cur:
+        if measure(trial, style, size, tracking) <= maxw or not cur:
             cur = trial
         else:
             lines.append(cur)
             cur = wd
     if cur:
         lines.append(cur)
-    return lines
+    # safety: split any single over-wide word by characters
+    fixed = []
+    for ln in lines:
+        if measure(ln, style, size, tracking) <= maxw:
+            fixed.append(ln)
+            continue
+        part = ""
+        for ch in ln:
+            if part and measure(part + ch, style, size, tracking) > maxw:
+                fixed.append(part)
+                part = ch
+            else:
+                part += ch
+        if part:
+            fixed.append(part)
+    return fixed
 
 
-def draw_para(cv, x, y_top, max_w, cap, col, text, lh=None, bold=False):
-    """Draw wrapped paragraph; returns y just below the last line."""
-    lh = lh or cap * 1.32
-    lines = wrap(text, max_w, cap)
+def draw_lines(x, y_top, lines, style, size, color, lh, tracking=0.0,
+               align="left", width=None):
+    """Draw wrapped lines; y_top is the top of the first line's cap box."""
     y = y_top
     for ln in lines:
-        draw_text(cv, x, y + cap, cap, col, ln, bold=bold)
+        w = measure(ln, style, size, tracking)
+        if align == "center" and width is not None:
+            lx = x + (width - w) / 2.0
+        elif align == "right" and width is not None:
+            lx = x + width - w
+        else:
+            lx = x
+        draw_text(lx, y + size * 0.70, ln, style, size, color, tracking)
         y += lh
     return y
 
-
-# ---------------------------------------------------------------- 3D art
-def shadow_ellipse(cv, cx, cy, rx, ry, col=(0, 0, 0)):
-    cv.ellipse(cx, cy, rx, ry, col)
-
-
-def building(cv, x, y_base, w, h, front, side, roof=None, windows=None,
-             win_col=(255, 240, 170), side_w=7.0):
-    """A 3D block: front face, darker side face, roof, lit windows,
-    a cast shadow and a highlight strip on the front's left edge."""
-    shadow_ellipse(cv, x + w / 2 + 2, y_base + 2, w * 0.62, 3.0)
-    # side face (darker), at least 6px wide
-    cv.poly([(x + w, y_base - h), (x + w + side_w, y_base - h - side_w * 0.55),
-             (x + w + side_w, y_base - side_w * 0.55), (x + w, y_base)],
-            side)
-    # roof
-    if roof is not None:
-        cv.poly([(x, y_base - h), (x + w, y_base - h),
-                 (x + w + side_w, y_base - h - side_w * 0.55),
-                 (x + side_w, y_base - h - side_w * 0.55)], roof)
-    # front face with vertical gradient shading
-    cv.vgrad(x, y_base - h, x + w, y_base, front, shade(front, 0.82), 10)
-    # highlight strip on the front's lit edge
-    cv.fill_rect(x + 1.5, y_base - h + 2, x + 4.5, y_base - 2,
-                 shade(front, 1.25))
-    if windows:
-        cols, rows, ww, wh, gx, gy = windows
-        for r in range(rows):
-            for c in range(cols):
-                wx = x + gx + c * (ww + gx)
-                wy = y_base - h + gy + r * (wh + gy)
-                if wx + ww <= x + w - 3 and wy + wh <= y_base - 3:
-                    cv.fill_rect(wx, wy, wx + ww, wy + wh, win_col)
+# -------------------------------------------------------------------- content
+REGION = {
+    "EUROPE": (43, 94, 167),
+    "MIDDLE EAST": (176, 48, 48),
+    "LATIN AM.": (208, 122, 31),
+    "N. AMERICA": (42, 127, 127),
+    "E. ASIA": (122, 74, 158),
+    "AFRICA": (63, 125, 58),
+    "SE ASIA": (47, 143, 107),
+    "OCEANIA": (90, 158, 196),
+    "S. ASIA": (176, 74, 125),
+    "WORLD": (107, 107, 107),
+}
 
 
-def tree(cv, x, y_base, s=1.0):
-    cv.fill_rect(x - 1.2 * s, y_base - 8 * s, x + 1.2 * s, y_base,
-                 (110, 70, 40))
-    cv.circle(x, y_base - 11 * s, 5.5 * s, (46, 140, 70))
-    cv.circle(x - 3.5 * s, y_base - 8 * s, 4.0 * s, (60, 165, 85))
-    cv.circle(x + 3.5 * s, y_base - 8 * s, 4.0 * s, (38, 120, 60))
-    cv.circle(x - 1.5 * s, y_base - 13 * s, 3.0 * s, (90, 190, 110))
+def tint(c, f=0.84):
+    return tuple(int(c[i] + (PAPER[i] - c[i]) * f + 0.5) for i in range(3))
 
 
-def person(cv, x, y_base, shirt, pants=(30, 30, 40), s=1.0):
-    cv.circle(x, y_base - 13 * s, 2.6 * s, (232, 190, 150))
-    cv.fill_rect(x - 2.2 * s, y_base - 10.5 * s, x + 2.2 * s, y_base - 4 * s,
-                 shirt)
-    cv.fill_rect(x - 2.0 * s, y_base - 4 * s, x - 0.2 * s, y_base, pants)
-    cv.fill_rect(x + 0.2 * s, y_base - 4 * s, x + 2.0 * s, y_base, pants)
-
-
-def sun(cv, x, y, r=9.0):
-    cv.circle(x, y, r + 3.5, (255, 225, 120))
-    cv.circle(x, y, r, (255, 205, 60))
-    cv.circle(x - r * 0.3, y - r * 0.3, r * 0.45, (255, 240, 170))
-
-
-def cloud_burst(cv, x, y, s=1.0):
-    cv.circle(x, y, 9 * s, (90, 90, 95))
-    cv.circle(x - 8 * s, y + 3 * s, 7 * s, (110, 110, 115))
-    cv.circle(x + 8 * s, y + 3 * s, 7 * s, (105, 105, 110))
-    cv.circle(x, y + 2 * s, 6 * s, (255, 170, 40))
-    cv.circle(x - 3 * s, y + 4 * s, 4 * s, (255, 205, 90))
-    cv.circle(x + 3 * s, y + 4 * s, 4 * s, (255, 190, 60))
-
-# ---------------------------------------------------------------- scenes
-def _clip(cv, x, y, w, h):
-    old = cv.clip
-    cv.clip = (int(x * SS), int(y * SS), int((x + w) * SS),
-               int((y + h) * SS))
-    return old
-
-
-def _sky(cv, x, y, w, h, top, bot, ground_col, gy=0.78):
-    cv.vgrad(x, y, x + w, y + h * gy, top, bot, 14)
-    cv.fill_rect(x, y + h * gy, x + w, y + h, ground_col)
-
-
-def scene_kunar(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (168, 208, 238), (214, 232, 244), (140, 190, 110))
-    sun(cv, x + 26, y + 16, 8)
-    building(cv, x + 12, y + h * 0.80, 62, 34, (238, 222, 170),
-             (190, 168, 120), roof=(196, 60, 55),
-             windows=(4, 2, 6, 7, 5, 6))
-    building(cv, x + 78, y + h * 0.80, 46, 26, (222, 214, 198),
-             (175, 168, 150), roof=(120, 120, 125),
-             windows=(3, 2, 5, 6, 5, 5))
-    cloud_burst(cv, x + w - 30, y + 34, 1.0)
-    tree(cv, x + w - 62, y + h * 0.80, 0.9)
-    person(cv, x + 30, y + h * 0.80, (180, 40, 40))
-    person(cv, x + 42, y + h * 0.80, (40, 60, 140))
-    cv.clip = old
-
-
-def scene_taipei(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (150, 196, 232), (205, 226, 240), (120, 122, 128),
-         gy=0.84)
-    building(cv, x + 10, y + h * 0.86, 34, 52, (120, 138, 168),
-             (82, 96, 128), roof=(70, 80, 100),
-             windows=(3, 4, 5, 6, 4, 6))
-    building(cv, x + 52, y + h * 0.86, 30, 66, (96, 116, 152),
-             (66, 80, 112), roof=(60, 70, 90),
-             windows=(2, 5, 5, 6, 4, 6))
-    building(cv, x + 90, y + h * 0.86, 40, 78, (130, 148, 178),
-             (88, 102, 134), roof=(75, 86, 106),
-             windows=(3, 6, 6, 6, 4, 6))
-    building(cv, x + 138, y + h * 0.86, 34, 46, (110, 128, 158),
-             (76, 90, 120), roof=(66, 76, 96),
-             windows=(3, 3, 5, 6, 4, 6))
-    building(cv, x + 180, y + h * 0.86, 30, 58, (122, 140, 170),
-             (84, 98, 130), roof=(72, 82, 102),
-             windows=(2, 4, 5, 6, 4, 6))
-    tree(cv, x + w - 14, y + h * 0.86, 0.9)
-    person(cv, x + 22, y + h * 0.86, (180, 40, 40))
-    person(cv, x + 32, y + h * 0.86, (40, 60, 140))
-    cv.clip = old
-
-
-def scene_melbourne(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (160, 202, 236), (212, 230, 242), (140, 190, 110))
-    # parliament: cream front, red pitched roof, blue dome, columns
-    bx, bw, bh = x + 34, 168, 44
-    by = y + h * 0.80
-    shadow_ellipse(cv, bx + bw / 2, by + 2, bw * 0.6, 3.0)
-    cv.poly([(bx, by - bh), (bx + bw, by - bh),
-             (bx + bw + 8, by - bh - 4), (bx + 8, by - bh - 4)],
-            (150, 130, 105))
-    cv.poly([(bx, by - bh), (bx + bw / 2, by - bh - 26),
-             (bx + bw, by - bh)], (200, 55, 48))
-    cv.poly([(bx + bw / 2, by - bh - 26), (bx + bw / 2 + 16, by - bh - 26),
-             (bx + bw / 2 + 16, by - bh - 8), (bx + bw / 2, by - bh - 8)],
-            (150, 40, 38))
-    cv.vgrad(bx, by - bh, bx + bw, by, (240, 228, 200), (205, 190, 160), 8)
-    for i in range(6):
-        cxp = bx + 14 + i * 26
-        cv.fill_rect(cxp, by - bh + 6, cxp + 7, by - 3, (250, 242, 220))
-        cv.fill_rect(cxp, by - bh + 6, cxp + 2, by - 3, (255, 250, 235))
-    cv.circle(bx + bw / 2 + 26, by - bh - 30, 10, (90, 120, 160))
-    cv.circle(bx + bw / 2 + 23, by - bh - 33, 4, (140, 175, 210))
-    tree(cv, x + 14, by, 1.0)
-    tree(cv, x + w - 16, by, 1.0)
-    person(cv, bx + 40, by, (180, 40, 40))
-    person(cv, bx + 130, by, (40, 60, 140))
-    cv.clip = old
-
-
-def scene_hagway(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (232, 170, 120), (245, 214, 170), (140, 190, 110))
-    # jet in the sky
-    jx, jy = x + 30, y + 18
-    cv.poly([(jx, jy), (jx + 46, jy + 6), (jx + 40, jy + 12),
-             (jx + 6, jy + 10)], (60, 70, 90))
-    cv.poly([(jx + 30, jy + 2), (jx + 38, jy - 6), (jx + 42, jy + 4)],
-            (80, 90, 110))
-    cv.poly([(jx + 46, jy + 6), (jx + 58, jy + 4), (jx + 48, jy + 12)],
-            (50, 60, 80))
-    building(cv, x + 14, y + h * 0.80, 56, 22, (226, 214, 190),
-             (180, 168, 145), roof=(150, 140, 125),
-             windows=(4, 1, 6, 6, 5, 5))
-    cloud_burst(cv, x + w - 32, y + 40, 0.9)
-    tree(cv, x + w - 60, y + h * 0.80, 0.85)
-    person(cv, x + 92, y + h * 0.80, (180, 40, 40))
-    cv.clip = old
-
-
-def scene_kyiv(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (18, 28, 66), (48, 62, 110), (70, 74, 82), gy=0.84)
-    cv.circle(x + w - 26, y + 14, 7, (240, 238, 220))
-    cv.circle(x + w - 28, y + 12, 3, (255, 255, 245))
-    building(cv, x + 8, y + h * 0.86, 36, 46, (52, 62, 96),
-             (32, 40, 66), roof=(28, 34, 58),
-             windows=(3, 4, 5, 6, 4, 6))
-    building(cv, x + 50, y + h * 0.86, 30, 60, (62, 72, 108),
-             (38, 46, 76), roof=(32, 38, 64),
-             windows=(2, 5, 5, 6, 4, 6))
-    building(cv, x + 86, y + h * 0.86, 40, 52, (48, 58, 92),
-             (30, 38, 62), roof=(26, 32, 54),
-             windows=(3, 4, 6, 6, 4, 6))
-    building(cv, x + 132, y + h * 0.86, 34, 66, (58, 68, 104),
-             (36, 44, 72), roof=(30, 36, 60),
-             windows=(3, 5, 5, 6, 4, 6))
-    building(cv, x + 172, y + h * 0.86, 26, 40, (50, 60, 94),
-             (31, 39, 64), roof=(27, 33, 56),
-             windows=(2, 3, 5, 6, 4, 6))
-    # small drone with lights
-    cv.fill_rect(x + 96, y + 12, x + 106, y + 15, (200, 200, 210))
-    cv.circle(x + 98, y + 13, 2.0, (255, 90, 60))
-    cv.circle(x + 104, y + 13, 2.0, (120, 255, 140))
-    cv.clip = old
-
-
-def scene_gaza(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (165, 205, 236), (212, 230, 242), (140, 190, 110))
-    building(cv, x + 16, y + h * 0.80, 96, 34, (245, 244, 238),
-             (200, 198, 190), roof=(200, 60, 55),
-             windows=(7, 2, 6, 7, 5, 6))
-    # red cross on the hospital front
-    cxp, cyp = x + 64, y + h * 0.80 - 22
-    cv.fill_rect(cxp - 9, cyp - 3, cxp + 9, cyp + 3, (200, 40, 40))
-    cv.fill_rect(cxp - 3, cyp - 9, cxp + 3, cyp + 9, (200, 40, 40))
-    building(cv, x + 118, y + h * 0.80, 52, 24, (232, 230, 222),
-             (190, 188, 180), roof=(120, 120, 125),
-             windows=(4, 1, 6, 6, 5, 5))
-    tree(cv, x + w - 16, y + h * 0.80, 0.9)
-    person(cv, x + 34, y + h * 0.80, (40, 60, 140))
-    person(cv, x + 46, y + h * 0.80, (180, 40, 40))
-    person(cv, x + 128, y + h * 0.80, (60, 60, 60))
-    cv.clip = old
-
-
-def scene_riyadh(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (155, 198, 234), (208, 228, 241), (120, 122, 128),
-         gy=0.84)
-    building(cv, x + 10, y + h * 0.86, 36, 48, (226, 205, 165),
-             (180, 160, 122), roof=(140, 120, 90),
-             windows=(3, 4, 5, 6, 4, 6))
-    building(cv, x + 54, y + h * 0.86, 30, 64, (236, 216, 178),
-             (188, 168, 132), roof=(150, 130, 100),
-             windows=(2, 5, 5, 6, 4, 6))
-    building(cv, x + 92, y + h * 0.86, 38, 42, (222, 200, 160),
-             (176, 156, 118), roof=(138, 118, 88),
-             windows=(3, 3, 5, 6, 4, 6))
-    building(cv, x + 138, y + h * 0.86, 34, 56, (232, 210, 170),
-             (184, 164, 126), roof=(146, 126, 96),
-             windows=(3, 4, 5, 6, 4, 6))
-    # intercept trail
-    cv.poly([(x + 150, y + 8), (x + 176, y + 26), (x + 172, y + 30),
-             (x + 146, y + 12)], (255, 255, 255))
-    cv.circle(x + 178, y + 28, 4, (255, 180, 60))
-    cv.circle(x + 178, y + 28, 2, (255, 230, 150))
-    person(cv, x + 26, y + h * 0.86, (40, 60, 140))
-    cv.clip = old
-
-
-def scene_newyork_shop(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (165, 205, 236), (212, 230, 242), (120, 122, 128),
-         gy=0.84)
-    bx, by, bw, bh = x + 8, y + h * 0.86, 176, 30
-    shadow_ellipse(cv, bx + bw / 2, by + 2, bw * 0.6, 3.0)
-    cv.vgrad(bx, by - bh, bx + bw, by, (242, 236, 224), (208, 200, 186), 8)
-    cv.poly([(bx + bw, by - bh), (bx + bw + 7, by - bh - 4),
-             (bx + bw + 7, by - 4), (bx + bw, by)], (180, 172, 158))
-    for i, ax in enumerate((16, 62, 108, 150)):
-        cv.poly([(bx + ax, by - bh + 2), (bx + ax + 26, by - bh + 2),
-                 (bx + ax + 26, by - bh + 12), (bx + ax, by - bh + 12)],
-                (200, 55, 48) if i % 2 == 0 else (40, 90, 160))
-    cv.fill_rect(bx + 20, by - 20, bx + 48, by - 2, (140, 195, 230))
-    cv.fill_rect(bx + 66, by - 20, bx + 94, by - 2, (140, 195, 230))
-    cv.fill_rect(bx + 118, by - 20, bx + 138, by - 2, (120, 90, 60))
-    # shopping bags
-    for i, bc in enumerate(((200, 40, 40), (40, 80, 180), (40, 160, 80))):
-        bx2 = bx + 148 + i * 12
-        cv.fill_rect(bx2, by - 10, bx2 + 9, by - 1, bc)
-        cv.fill_rect(bx2 + 2, by - 13, bx2 + 7, by - 10, bc)
-    person(cv, bx + 56, by, (180, 40, 40))
-    cv.clip = old
-
-
-def scene_entebbe(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (165, 205, 236), (212, 230, 242), (140, 190, 110))
-    building(cv, x + 14, y + h * 0.80, 84, 30, (240, 238, 230),
-             (195, 192, 184), roof=(60, 160, 90),
-             windows=(6, 2, 6, 7, 5, 6))
-    building(cv, x + 104, y + h * 0.80, 52, 20, (228, 226, 218),
-             (185, 182, 174), roof=(60, 160, 90),
-             windows=(4, 1, 6, 6, 5, 5))
-    tree(cv, x + w - 16, y + h * 0.80, 0.9)
-    person(cv, x + 40, y + h * 0.80, (40, 90, 160))
-    person(cv, x + 52, y + h * 0.80, (180, 40, 40))
-    person(cv, x + 116, y + h * 0.80, (60, 60, 60))
-    cv.clip = old
-
-
-def scene_falklands(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (165, 205, 236), (212, 230, 242), (70, 140, 200),
-         gy=0.62)
-    sea_y = y + h * 0.62
-    cv.vgrad(x, sea_y, x + w, y + h, (80, 150, 210), (40, 100, 170), 8)
-    cv.fill_rect(x + 10, sea_y + 8, x + 60, sea_y + 10, (255, 255, 255))
-    cv.fill_rect(x + 120, sea_y + 16, x + 170, sea_y + 18, (255, 255, 255))
-    # oil platform: legs, deck, derrick, crane
-    px, py = x + 78, sea_y + 34
-    cv.poly([(px - 26, py), (px - 14, py - 34), (px - 10, py - 34),
-             (px - 18, py)], (60, 66, 74))
-    cv.poly([(px + 26, py), (px + 14, py - 34), (px + 10, py - 34),
-             (px + 18, py)], (60, 66, 74))
-    cv.fill_rect(px - 30, py - 42, px + 30, py - 32, (90, 96, 106))
-    cv.fill_rect(px - 30, py - 42, px + 30, py - 39, (130, 136, 146))
-    cv.poly([(px - 6, py - 42), (px + 2, py - 42), (px + 8, py - 66),
-             (px + 0, py - 66)], (70, 76, 86))
-    cv.poly([(px + 8, py - 66), (px + 40, py - 58), (px + 38, py - 52),
-             (px + 6, py - 60)], (80, 86, 96))
-    cv.fill_rect(px - 22, py - 32, px - 8, py - 22, (255, 220, 120))
-    cv.fill_rect(px + 10, py - 32, px + 24, py - 22, (255, 220, 120))
-    cv.circle(px + 34, py - 44, 2.5, (255, 90, 60))
-    # gulls
-    for gx, gy in ((x + 24, y + 14), (x + 40, y + 20), (x + 150, y + 12)):
-        cv.poly([(gx - 5, gy), (gx, gy - 3), (gx + 5, gy)], (40, 40, 50))
-    sun(cv, x + w - 22, y + 16, 7)
-    cv.clip = old
-
-
-def scene_crete(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (165, 205, 236), (212, 230, 242), (70, 140, 200),
-         gy=0.45)
-    sea_y = y + h * 0.45
-    cv.vgrad(x, sea_y, x + w, y + h, (80, 150, 210), (35, 95, 165), 10)
-    sun(cv, x + w - 24, y + 14, 7)
-    # rescue ship: red hull with darker side, white cabin, mast
-    sx, sy = x + 34, sea_y + 30
-    shadow_ellipse(cv, sx + 55, sy + 6, 62, 3.0)
-    cv.poly([(sx, sy - 8), (sx + 110, sy - 8), (sx + 100, sy + 6),
-             (sx + 10, sy + 6)], (205, 55, 45))
-    cv.poly([(sx + 110, sy - 8), (sx + 118, sy - 5), (sx + 106, sy + 6),
-             (sx + 100, sy + 6)], (150, 38, 32))
-    cv.fill_rect(sx + 40, sy - 24, sx + 78, sy - 8, (245, 244, 238))
-    cv.fill_rect(sx + 40, sy - 24, sx + 78, sy - 21, (255, 255, 255))
-    cv.fill_rect(sx + 46, sy - 20, sx + 56, sy - 12, (140, 195, 230))
-    cv.fill_rect(sx + 62, sy - 20, sx + 72, sy - 12, (140, 195, 230))
-    cv.fill_rect(sx + 56, sy - 36, sx + 60, sy - 24, (70, 76, 86))
-    cv.circle(sx + 58, sy - 38, 2.5, (255, 90, 60))
-    # small lifeboat
-    cv.poly([(sx + 122, sy + 2), (sx + 150, sy + 2), (sx + 144, sy + 9),
-             (sx + 128, sy + 9)], (255, 180, 60))
-    cv.poly([(sx + 150, sy + 2), (sx + 156, sy + 4), (sx + 148, sy + 9),
-             (sx + 144, sy + 9)], (200, 130, 40))
-    person(cv, sx + 132, sy + 2, (40, 60, 140))
-    person(cv, sx + 142, sy + 2, (200, 200, 200))
-    cv.fill_rect(x + 12, sea_y + 12, x + 44, sea_y + 14, (255, 255, 255))
-    cv.fill_rect(x + 130, sea_y + 22, x + 168, sea_y + 24, (255, 255, 255))
-    cv.clip = old
-
-
-def scene_parade(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (165, 205, 236), (212, 230, 242), (120, 122, 128),
-         gy=0.82)
-    # balloons
-    cv.ellipse(x + 52, y + 20, 16, 12, (205, 55, 45))
-    cv.ellipse(x + 50, y + 18, 6, 4, (235, 120, 105))
-    cv.fill_rect(x + 51, y + 32, x + 53, y + 46, (90, 90, 95))
-    cv.ellipse(x + 138, y + 16, 13, 10, (60, 110, 200))
-    cv.ellipse(x + 136, y + 14, 5, 3, (130, 175, 235))
-    cv.fill_rect(x + 137, y + 26, x + 139, y + 40, (90, 90, 95))
-    building(cv, x + 8, y + h * 0.84, 30, 34, (226, 205, 165),
-             (180, 160, 122), roof=(140, 120, 90),
-             windows=(2, 3, 5, 6, 4, 6))
-    building(cv, x + 158, y + h * 0.84, 30, 40, (210, 200, 185),
-             (168, 158, 142), roof=(130, 125, 115),
-             windows=(2, 3, 5, 6, 4, 6))
-    for i, (px, shirt) in enumerate(((70, (180, 40, 40)), (84, (40, 90, 160)),
-                                     (98, (40, 160, 80)), (112, (200, 160, 40)),
-                                     (126, (140, 60, 160)))):
-        person(cv, x + px, y + h * 0.84, shirt, s=0.9)
-    cv.clip = old
-
-
-def scene_peru(cv, x, y, w, h):
-    old = _clip(cv, x, y, w, h)
-    _sky(cv, x, y, w, h, (165, 205, 236), (212, 230, 242), (120, 175, 105))
-    # green mountains with shaded side faces
-    cv.poly([(x + 4, y + h), (x + 62, y + 22), (x + 118, y + h)],
-            (90, 160, 95))
-    cv.poly([(x + 62, y + 22), (x + 118, y + h), (x + 92, y + h)],
-            (60, 125, 70))
-    cv.poly([(x + 96, y + h), (x + 148, y + 34), (x + 196, y + h)],
-            (105, 175, 105))
-    cv.poly([(x + 148, y + 34), (x + 196, y + h), (x + 172, y + h)],
-            (70, 135, 78))
-    cv.poly([(x + 54, y + 30), (x + 62, y + 22), (x + 70, y + 30)],
-            (245, 245, 240))
-    # helicopter
-    hx, hy = x + 108, y + 20
-    cv.fill_rect(hx - 34, hy - 3, hx + 34, hy - 1, (50, 60, 50))
-    cv.poly([(hx - 26, hy), (hx + 26, hy), (hx + 18, hy + 12),
-             (hx - 18, hy + 12)], (52, 92, 58))
-    cv.poly([(hx + 26, hy), (hx + 30, hy + 2), (hx + 22, hy + 12),
-             (hx + 18, hy + 12)], (36, 66, 42))
-    cv.poly([(hx + 18, hy + 4), (hx + 44, hy + 2), (hx + 44, hy + 7),
-             (hx + 18, hy + 9)], (52, 92, 58))
-    cv.fill_rect(hx - 14, hy + 1, hx - 2, hy + 9, (160, 210, 230))
-    cv.circle(hx - 20, hy + 13, 2.5, (40, 40, 40))
-    cv.circle(hx + 12, hy + 13, 2.5, (40, 40, 40))
-    cv.circle(hx + 44, hy + 4, 2.0, (200, 60, 50))
-    # smoke wisp from the far slope
-    cv.circle(x + 158, y + h - 22, 6, (200, 200, 200))
-    cv.circle(x + 166, y + h - 28, 5, (215, 215, 215))
-    cv.clip = old
-
-# ---------------------------------------------------------------- data
-TOP_LINE = ("THE WORLD IN ONE DAY \u2022 44 STORIES \u2022 10 REGIONS "
-            "\u2022 13 DRAWN SCENES \u2022 18 SOURCES \u2014 EVERY ONE FROM "
-            "SATURDAY 28 NOVEMBER 2026")
+TOP_STRIP = ("THE WORLD IN ONE DAY \u2022 44 STORIES \u2022 10 REGIONS "
+             "\u2022 13 DRAWN SCENES \u2022 18 SOURCES \u2014 EVERY ONE FROM "
+             "SATURDAY 28 NOVEMBER 2026")
 MASTHEAD = "Saturday 28 November 2026"
 SUBHEAD = ("A blast beside an Afghan school kills 10 \u2022 Taiwan and "
            "Victoria vote \u2022 Black Friday takings hit a record $13.1bn")
-UTC_LINE = ("SATURDAY IN UTC  01:24 Missile down \u2022 04:33 Kunar blast "
-            "\u2022 06:29 Drones hit Kyiv \u2022 09:42 Myanmar strike "
-            "\u2022 11:30 Bridge hit \u2022 13:20 Albanian landslides")
+CHIPS = [("EUROPE", 9), ("MIDDLE EAST", 6), ("LATIN AM.", 6),
+         ("N. AMERICA", 5), ("E. ASIA", 4), ("AFRICA", 4), ("SE ASIA", 3),
+         ("OCEANIA", 3), ("S. ASIA", 2), ("WORLD", 2)]
+UTC_STRIP = ("SATURDAY IN UTC  01:24 Missile down \u2022 04:33 Kunar blast "
+             "\u2022 06:29 Drones hit Kyiv \u2022 09:42 Myanmar strike "
+             "\u2022 11:30 Bridge hit \u2022 13:20 Albanian landslides")
 
-CHIPS = [("EUROPE 9", (47, 111, 208)), ("MIDDLE EAST 6", (200, 106, 30)),
-         ("LATIN AM. 6", (46, 158, 91)), ("N. AMERICA 5", (176, 58, 122)),
-         ("E. ASIA 4", (211, 58, 44)), ("AFRICA 4", (232, 160, 32)),
-         ("SE ASIA 3", (31, 158, 143)), ("OCEANIA 3", (122, 134, 216)),
-         ("S. ASIA 2", (142, 95, 192)), ("WORLD 2", (107, 107, 107))]
-
-NUMBERS = [("1,246", "drones downed overnight"),
-           ("$13.1bn", "Black Friday online spend"),
-           ("110", "hurt in the Kunar school blast"),
-           ("4,000", "rescued off Crete in a day"),
-           ("$51", "Brent crude"),
-           ("12 yrs", "Labor rule in Victoria ends")]
-
+# heroes: (place, field, chip, headline, deck, why, source, scene)
 HEROES = [
-    dict(num=1, stat="10 DEAD - 110 HURT", kicker="KUNAR \u2022 DISASTER",
-         headline="Blast beside Afghan school kills 10",
-         body=("A mining-explosives depot beside a middle school in "
-               "Asadabad blew up, killing 10 students."),
-         why="Officials blame depot carelessness.", source="AFP",
-         scene="kunar"),
-    dict(num=2, stat="KMT HOLDS TAIPEI", kicker="TAIPEI \u2022 ELECTION",
-         headline="Opposition holds Taipei",
-         body=("The KMT kept Taipei and New Taipei; the DPP nearly "
-               "doubled its seats."),
-         why="Opposition keeps the capital.", source="REUTERS",
-         scene="taipei"),
-    dict(num=3, stat="LABOR OUT - 12 YRS", kicker="MELBOURNE \u2022 ELECTION",
-         headline="Labor loses Victoria after 12 years",
-         body=("Coalition wins a majority; Premier Ben Carroll concedes "
-               "and loses his seat."),
-         why="Coalition majority ends Labor rule.", source="GUARDIAN",
-         scene="melbourne"),
+    ("KUNAR", "DISASTER", "10 DEAD \u00b7 110 HURT",
+     "Blast beside Afghan school kills 10",
+     "A mining-explosives depot beside a middle school in Asadabad blew "
+     "up, killing 10 students.",
+     "Officials blame depot carelessness.", "AFP", "kunar"),
+    ("TAIPEI", "ELECTION", "KMT HOLDS TAIPEI",
+     "Opposition holds Taipei",
+     "The KMT kept Taipei and New Taipei, the DPP nearly doubled its seats.",
+     "Opposition keeps the capital.", "REUTERS", "taipei"),
+    ("MELBOURNE", "ELECTION", "LABOR OUT \u00b7 12 YRS",
+     "Labor loses Victoria after 12 years",
+     "Coalition wins a majority; Premier Ben Carroll concedes and loses "
+     "his seat.",
+     "Coalition majority ends Labor rule.", "GUARDIAN", "melbourne"),
 ]
 
+# mediums: (num, place, field, chip, headline, deck, source, scene)
+# NBSP (\u00a0) keeps "at least 30" on one line in panel 4.
 MEDIUMS = [
-    dict(num=4, stat="30 DEAD", kicker="HAGWAY \u2022 WAR",
-         headline="Myanmar airstrike on school kills at least 30",
-         body=("Four 500-pound bombs hit a school and monastery, the "
-               "opposition said."),
-         source="REUTERS", scene="hagway"),
-    dict(num=5, stat="1,246 CLAIMED", kicker="KYIV \u2022 WAR",
-         headline="Russia says it downed 1,246 Ukrainian drones",
-         body=("Moscow claims a record night; Ukraine reports nine hurt "
-               "in Kyiv."),
-         source="AP", scene="kyiv"),
-    dict(num=6, stat="2 DEAD", kicker="GAZA CITY \u2022 WAR",
-         headline="Funerals for two MSF guards killed",
-         body=("Mourners bury two MSF guards; MSF says the site was "
-               "marked."),
-         source="AP", scene="gaza"),
-    dict(num=7, stat="MISSILE DOWNED", kicker="RIYADH \u2022 WAR",
-         headline="Saudi intercepts Houthi missile over Riyadh",
-         body=("A ballistic missile was also downed; strikes on Sanaa "
-               "wounded 13."),
-         source="REUTERS", scene="riyadh"),
-    dict(num=8, stat="$13.1BN", kicker="NEW YORK \u2022 BUSINESS",
-         headline="Black Friday online spend hits record $13.1bn",
-         body=("Adobe counts Friday\u2019s online takings up 11.7%, "
-               "beating its forecast."),
-         source="REUTERS", scene="shop"),
-    dict(num=9, stat="FIRST mRNA TRIAL", kicker="ENTEBBE \u2022 HEALTH",
-         headline="Uganda starts Africa\u2019s first mRNA Ebola trial",
-         body=("Targeting Bundibugyo Ebola, which has no licensed "
-               "vaccine."),
-         source="AL JAZEERA", scene="entebbe"),
-    dict(num=10, stat="TRIBUNAL 18-3", kicker="FALKLANDS \u2022 LAW",
-         headline="Tribunal rejects Argentine bid to halt oil drilling",
-         body=("Voted 18-3, it has no say over sovereignty, clearing "
-               "the Sea Lion field."),
-         source="OFFICIAL", scene="falklands"),
-    dict(num=11, stat="1,000 RESCUED", kicker="CRETE \u2022 MIGRATION",
-         headline="Greece rescues about 1,000 off Crete in a day",
-         body=("Two boats retrieved and 41 rescued off Gavdos in a "
-               "dozen operations."),
-         source="REUTERS", scene="crete"),
-    dict(num=12, stat="100TH PARADE", kicker="NEW YORK \u2022 CULTURE",
-         headline="100th Macy\u2019s parade marches two days late",
-         body=("Delayed by Thursday\u2019s storm, it stepped off on "
-               "Saturday."),
-         source="AP", scene="parade"),
-    dict(num=13, stat="8 DEAD", kicker="PERU \u2022 DISASTER",
-         headline="Peruvian helicopter crash kills eight",
-         body=("It crashed on a rescue mission in a coca region; the "
-               "pilot alone survived."),
-         source="BBC", scene="peru"),
+    (4, "HAGWAY", "WAR", "30 DEAD",
+     "Myanmar airstrike on school kills at\u00a0least\u00a030",
+     "Four 500-pound bombs hit a school and monastery, the opposition said.",
+     "REUTERS", "myanmar"),
+    (5, "KYIV", "WAR", "1,246 CLAIMED",
+     "Russia says it downed 1,246 Ukrainian drones",
+     "Moscow claims a record night; Ukraine reports nine hurt in Kyiv.",
+     "AP", "kyiv"),
+    (6, "GAZA CITY", "WAR", "2 DEAD",
+     "Funerals for two MSF guards killed",
+     "Mourners bury two MSF guards; MSF says the site was marked.",
+     "AP", "gaza"),
+    (7, "RIYADH", "WAR", "MISSILE DOWNED",
+     "Saudi intercepts Houthi missile over Riyadh",
+     "A ballistic missile was also downed; strikes on Sanaa wounded 13.",
+     "REUTERS", "riyadh"),
+    (8, "NEW YORK", "BUSINESS", "$13.1BN",
+     "Black Friday online spend hits record $13.1bn",
+     "Adobe counts Friday\u2019s online takings up 11.7%, beating its forecast.",
+     "REUTERS", "blackfriday"),
+    (9, "ENTEBBE", "HEALTH", "FIRST mRNA TRIAL",
+     "Uganda starts Africa\u2019s first mRNA Ebola trial",
+     "Targeting Bundibugyo Ebola, which has no licensed vaccine.",
+     "AL JAZEERA", "entebbe"),
+    (10, "FALKLANDS", "LAW", "TRIBUNAL 18\u20133",
+     "Tribunal rejects Argentina bid to halt oil drilling",
+     "Voted 18\u20133, it has no say over sovereignty, clearing the Sea Lion field.",
+     "OFFICIAL", "falklands"),
+    (11, "CRETE", "MIGRATION", "1,000 RESCUED",
+     "Greece rescues about 1,000 off Crete in a day",
+     "Two boats retrieved and 41 rescued off Gavdos in a dozen operations.",
+     "REUTERS", "crete"),
+    (12, "NEW YORK", "CULTURE", "100TH PARADE",
+     "100th Macy\u2019s parade marches two days late",
+     "Delayed by Thursday\u2019s storm, it stepped off on Saturday.",
+     "AP", "macys"),
+    (13, "PERU", "DISASTER", "8 DEAD",
+     "Peruvian helicopter crash kills eight",
+     "It crashed on a rescue mission in a coca region; the pilot alone survived.",
+     "BBC", "peru"),
 ]
 
-# (number, region colour, text) — 31 items, full text, full source names.
-C_NAM = (176, 58, 122)    # North America
-C_LAT = (46, 158, 91)     # Latin America
-C_EUR = (47, 111, 208)    # Europe
-C_ME = (200, 106, 30)     # Middle East
-C_AFR = (232, 160, 32)    # Africa
-C_ASI = (31, 158, 143)    # Asia
-C_EAS = (211, 58, 44)     # East Asia
-C_OCE = (122, 134, 216)   # Oceania
-C_SAS = (142, 95, 192)    # South Asia
-C_WLD = (107, 107, 107)   # World
+NUMBERS = [
+    ("1,246", "drones downed overnight"),
+    ("$13.1bn", "Black Friday online spend"),
+    ("110", "hurt in the Kunar school blast"),
+    ("4,000", "rescued off Crete in a day"),
+    ("$51", "Brent crude"),
+    ("12 yrs", "Labor rule in Victoria ends"),
+]
+
+# also list: (num, region, city, text, source)
 ALSO = [
-    (14, C_NAM, "New York: Storm leaves 1.5 million in the dark (Associated Press)"),
-    (15, C_NAM, "San Francisco: OpenAI countersues Apple over secrets (Bloomberg)"),
-    (16, C_NAM, "Los Angeles: Magnitude 7.0 quake strikes off the coast (Reuters)"),
-    (17, C_LAT, "Brasilia: Lula picks banker Trabuco as finance minister (La Nacion)"),
-    (18, C_LAT, "Caracas: Venezuela to repeal opposition ban law (Al Jazeera)"),
-    (19, C_LAT, "Buenos Aires: Senate bans gambling ads in 12 to 2 vote (MercoPress)"),
-    (20, C_LAT, "Santiago: Chile counts votes in a tight runoff (Reuters)"),
-    (21, C_EUR, "Paris: 44,500 march as protest turnout falls (Reuters)"),
-    (22, C_EUR, "Tirana: Student-led protest turns violent (Reuters)"),
-    (23, C_EUR, "Brussels: European Union summit ends with no budget deal (CNBC)"),
-    (24, C_EUR, "London: Energy bills to rise 26 percent in January (Reuters)"),
-    (25, C_EUR, "Berlin: Merz hails French outlook for the new year (Reuters)"),
-    (26, C_EUR, "Madrid: Spain ceases oil imports from Russia (Reuters)"),
-    (27, C_EUR, "Rome: Italy passes 2026 budget after a late vote (Reuters)"),
-    (28, C_ME, "Jerusalem: Netanyahu offers new Gaza ceasefire terms (Reuters)"),
-    (29, C_ME, "Kuwait City: Italy and Kuwait blame Iran for drone deaths (ANSA)"),
-    (30, C_ME, "Baghdad: Iran urges Iraq to reject foreign interference (Reuters)"),
-    (31, C_ME, "Doha: Russell takes Qatar Grand Prix pole (Formula 1)"),
-    (32, C_AFR, "Johannesburg: Ramaphosa to pull troops from DR Congo (France 24)"),
-    (33, C_AFR, "Bissau: Junta delays elections to 2026 (Africanews)"),
-    (34, C_AFR, "Algiers: Algeria votes locally, 29.1 percent turnout (APS)"),
-    (35, C_ASI, "Bangkok: Thailand to ban Myanmar mining chemicals (Reuters)"),
-    (36, C_ASI, "Bangkok: Chinese radar spotted in Cambodian naval base (SCMP)"),
-    (37, C_EAS, "Shanghai: Composite jumps 3.71 percent, Hang Seng up 2.1 (CNBC)"),
-    (38, C_EAS, "Tokyo: Births rise for first time in 11 years (Japan Times)"),
-    (39, C_EAS, "Gwangju: South Korea breaks ground on major AI campus (Yonhap)"),
-    (40, C_OCE, "Christchurch: Beach rescues hit a record high (Radio New Zealand)"),
-    (41, C_OCE, "Sydney: Heatwave breaks November records (ABC)"),
-    (42, C_SAS, "New Delhi: Sensex closes at a record high (Reuters)"),
-    (43, C_EUR, "Geneva: Ukraine peace talks open round two (Reuters)"),
-    (44, C_WLD, "Malaga: Spain beat Britain to reach Davis Cup Final (Reuters)"),
+    (14, "N. AMERICA", "New York", "Storm leaves 1.5 million in the dark",
+     "Associated Press"),
+    (15, "N. AMERICA", "San Francisco", "OpenAI countersues Apple over secrets",
+     "Bloomberg"),
+    (16, "N. AMERICA", "Los Angeles", "Magnitude 7.0 quake strikes off the coast",
+     "Reuters"),
+    (17, "LATIN AM.", "Brasilia", "Lula picks banker Trabuco as finance minister",
+     "La Naci\u00f3n"),
+    (18, "LATIN AM.", "Caracas", "Venezuela to repeal opposition ban law",
+     "Al Jazeera"),
+    (19, "LATIN AM.", "Buenos Aires", "Senate bans gambling ads in 12 to 2 vote",
+     "MercoPress"),
+    (20, "LATIN AM.", "Santiago", "Chile counts votes in a tight runoff",
+     "Reuters"),
+    (21, "EUROPE", "Paris", "44,500 march as protest turnout falls",
+     "Reuters"),
+    (22, "EUROPE", "Tirana", "Student-led protest turns violent",
+     "Reuters"),
+    (23, "EUROPE", "Brussels", "European Union summit ends with no budget deal",
+     "CNBC"),
+    (24, "EUROPE", "London", "Energy bills to rise 26 percent in January",
+     "Reuters"),
+    (25, "EUROPE", "Berlin", "Merz hails French outlook for the new year",
+     "Reuters"),
+    (26, "EUROPE", "Madrid", "Spain ceases oil imports from Russia",
+     "Reuters"),
+    (27, "EUROPE", "Rome", "Italy passes 2026 budget after a late vote",
+     "Reuters"),
+    (28, "MIDDLE EAST", "Jerusalem", "Netanyahu offers new Gaza ceasefire terms",
+     "Reuters"),
+    (29, "MIDDLE EAST", "Kuwait City", "Italy and Kuwait blame Iran for drone deaths",
+     "ANSA"),
+    (30, "MIDDLE EAST", "Baghdad", "Iran urges Iraq to reject foreign interference",
+     "Reuters"),
+    (31, "MIDDLE EAST", "Doha", "Russell takes Qatar Grand Prix pole",
+     "Formula 1"),
+    (32, "AFRICA", "Johannesburg", "Ramaphosa to pull troops from DR Congo",
+     "France 24"),
+    (33, "AFRICA", "Bissau", "Junta delays elections to 2026",
+     "Africanews"),
+    (34, "AFRICA", "Algiers", "Algeria votes locally, 29.1 percent turnout",
+     "APS"),
+    (35, "SE ASIA", "Bangkok", "Thailand to ban Myanmar mining chemicals",
+     "Reuters"),
+    (36, "SE ASIA", "Bangkok", "Chinese radar spotted in Cambodian naval base",
+     "SCMP"),
+    (37, "E. ASIA", "Shanghai", "Composite jumps 3.71 percent, Hang Seng up 2.1",
+     "CNBC"),
+    (38, "E. ASIA", "Tokyo", "Births rise for first time in 11 years",
+     "Japan Times"),
+    (39, "E. ASIA", "Gwangju", "South Korea breaks ground on major AI campus",
+     "Yonhap"),
+    (40, "OCEANIA", "Christchurch", "Beach rescues hit a record high",
+     "Radio New Zealand"),
+    (41, "OCEANIA", "Sydney", "Heatwave breaks November records",
+     "ABC"),
+    (42, "S. ASIA", "New Delhi", "Sensex closes at a record high",
+     "Reuters"),
+    (43, "WORLD", "Geneva", "Ukraine peace talks open round two",
+     "Reuters"),
+    (44, "WORLD", "Malaga", "Spain beat Britain to reach Davis Cup Final",
+     "Reuters"),
 ]
 
-STILL = ("STILL TO COME (UTC):  Spain votes Sun 29 Nov \u2022 Estonia "
-         "closes Russia crossings 1 Dec \u2022 Thailand mining-chemical "
-         "ban 30 Nov")
+STILL_TO_COME = ("Spain votes Sun 29 Nov \u2022 Estonia closes Russia "
+                 "crossings 1 Dec \u2022 Thailand mining-chemical ban 30 Nov")
 
-DATE_CHECK = ["Pacific Anchor strikes \u2013 Fri 27 Nov",
-              "$6.3bn crypto theft \u2013 29 Oct",
-              "Kenya cult verdict \u2013 Fri 27 Nov",
-              "Norse Atlantic filing \u2013 Fri 27 Nov",
-              "ICJ Rohingya ruling \u2013 21 Nov"]
+DATE_CHECK = [
+    ("Pacific Archer strikes", "Fri 27 Nov"),
+    ("$6.3bn crypto theft", "Fri 27 Nov"),
+    ("Kenya cult verdict", "Fri 27 Nov"),
+    ("Norse Atlantic filing", "Fri 27 Nov"),
+    ("ICJ Rohingya ruling", "21 Nov"),
+]
 
-HOW_SURE = [("OFFICIAL", (20, 140, 70), " an authority\u2019s own word"),
-            ("CONFIRMED", (30, 90, 200), " two or more sources"),
-            ("REPORTED", (220, 140, 20), " one named outlet; "),
-            ("CLAIM", (200, 40, 40), " one side\u2019s word"),
-            (None, None, "Every story happened on, or was first reported on,"),
-            (None, None, "Saturday 28 November 2026.")]
+HOW_SURE = [
+    ("OFFICIAL", "an authority\u2019s own word or count"),
+    ("CONFIRMED", "two or more sources"),
+    ("REPORTED", "one named outlet"),
+    ("CLAIM", "one side\u2019s word, unverified"),
+]
 
-MAP_LEGEND = ["1 Asadabad - 2 Taipei - 3 Melbourne - 4 Hagway - 5 Kyiv - "
-              "6 Gaza City - 7 Riyadh",
-              "8 New York - 9 Entebbe - 10 Falklands - 11 Crete - "
-              "12 New York - 13 Peru"]
+HOW_SURE_FOOT = ("Every story happened on, or was first reported on, "
+                 "Saturday 28 November 2026.")
 
-SCENES = {"kunar": scene_kunar, "taipei": scene_taipei,
-          "melbourne": scene_melbourne, "hagway": scene_hagway,
-          "kyiv": scene_kyiv, "gaza": scene_gaza, "riyadh": scene_riyadh,
-          "shop": scene_newyork_shop, "entebbe": scene_entebbe,
-          "falklands": scene_falklands, "crete": scene_crete,
-          "parade": scene_parade, "peru": scene_peru}
+MAP_LEGEND = ("1 Asadabad - 2 Taipei - 3 Melbourne - 4 Hagway - 5 Kyiv - "
+              "6 Gaza City - 7 Riyadh - 8 New York - 9 Entebbe - "
+              "10 Falklands - 11 Crete - 12 New York - 13 Peru")
 
-# ---------------------------------------------------------------- map
-# Continents as (colour, [(u, v), ...]) in map-rect fractions; each region
-# a distinct soft colour matching the chip palette.
+# --------------------------------------------------------------------- scenes
+# Thirteen small vector scenes: gradient sky, ground, buildings and
+# figures with cast shadows and a lit side, drawn from simple shapes.
+
+
+def _win_grid(x0, y0, cols, rows, cw, ch, gx, gy, col, lit):
+    for r in range(rows):
+        for cc in range(cols):
+            c = lit if (r * 7 + cc * 3) % 4 != 0 else col
+            fill_rect(x0 + cc * (cw + gx), y0 + r * (ch + gy),
+                      x0 + cc * (cw + gx) + cw, y0 + r * (ch + gy) + ch, c)
+
+
+def _tree(x, y, s, trunk=(90, 60, 40)):
+    fill_rect(x - s * 0.06, y - s * 0.45, x + s * 0.06, y, trunk)
+    circle(x, y - s * 0.62, s * 0.34, (58, 122, 62))
+    circle(x - s * 0.2, y - s * 0.45, s * 0.24, (74, 140, 74))
+    circle(x + s * 0.2, y - s * 0.45, s * 0.24, (48, 108, 54))
+
+
+def _person(x, y, s, col):
+    circle(x, y - s * 0.82, s * 0.16, (222, 190, 160))
+    fill_rect(x - s * 0.16, y - s * 0.66, x + s * 0.16, y, col)
+
+
+def _blast(x, y, r, core=(255, 214, 90)):
+    pts = []
+    for i in range(16):
+        a = math.radians(i * 22.5)
+        rr = r if i % 2 == 0 else r * 0.45
+        pts.append((x + rr * math.cos(a), y + rr * math.sin(a)))
+    fill_poly(pts, (240, 120, 30))
+    circle(x, y, r * 0.55, core)
+
+
+def _smoke(x, y, r, col=(120, 116, 110)):
+    circle(x - r * 0.5, y, r * 0.55, col)
+    circle(x + r * 0.4, y - r * 0.2, r * 0.6, (140, 136, 130))
+    circle(x, y - r * 0.55, r * 0.5, (105, 101, 96))
+
+
+def _shadow(x, y, w, h=5, c=(70, 70, 70)):
+    # a dark ground-tinted ellipse, drawn before the subject so it reads
+    # as a cast shadow rather than a hard black shape
+    ellipse(x, y, w / 2.0, h, c)
+
+
+def scene_kunar(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.62, (250, 214, 170), (244, 178, 128))
+    fill_rect(x, y + h * 0.62, x + w, y + h, (126, 176, 96))
+    _shadow(x + w * 0.30, y + h * 0.80, w * 0.42, 4, (88, 128, 66))
+    fill_rect(x + w * 0.10, y + h * 0.34, x + w * 0.48, y + h * 0.78,
+              (238, 226, 200))
+    fill_poly([(x + w * 0.08, y + h * 0.36), (x + w * 0.29, y + h * 0.16),
+               (x + w * 0.50, y + h * 0.36)], (178, 60, 44))
+    _win_grid(x + w * 0.15, y + h * 0.44, 3, 2, w * 0.06, h * 0.07,
+              w * 0.04, h * 0.05, (120, 110, 90), (255, 220, 130))
+    _blast(x + w * 0.66, y + h * 0.42, h * 0.22)
+    _smoke(x + w * 0.82, y + h * 0.30, h * 0.13)
+    _tree(x + w * 0.88, y + h * 0.80, h * 0.30)
+    _person(x + w * 0.58, y + h * 0.80, h * 0.22, (60, 60, 120))
+
+
+def scene_taipei(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.66, (168, 196, 222), (214, 226, 238))
+    fill_rect(x, y + h * 0.66, x + w, y + h, (120, 120, 118))
+    fill_rect(x + w * 0.06, y + h * 0.30, x + w * 0.22, y + h * 0.80,
+              (96, 110, 140))
+    fill_rect(x + w * 0.26, y + h * 0.44, x + w * 0.40, y + h * 0.80,
+              (120, 134, 164))
+    fill_poly([(x + w * 0.48, y + h * 0.80), (x + w * 0.48, y + h * 0.34),
+               (x + w * 0.56, y + h * 0.10), (x + w * 0.64, y + h * 0.34),
+               (x + w * 0.64, y + h * 0.80)], (70, 96, 130))
+    _win_grid(x + w * 0.09, y + h * 0.36, 2, 4, w * 0.045, h * 0.05,
+              w * 0.03, h * 0.04, (60, 70, 90), (255, 214, 120))
+    _win_grid(x + w * 0.50, y + h * 0.40, 2, 3, w * 0.04, h * 0.05,
+              w * 0.03, h * 0.04, (60, 70, 90), (255, 214, 120))
+    fill_rect(x + w * 0.72, y + h * 0.52, x + w * 0.92, y + h * 0.80,
+              (150, 160, 170))
+    _tree(x + w * 0.84, y + h * 0.80, h * 0.26)
+
+
+def scene_melbourne(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.60, (190, 214, 236), (236, 232, 214))
+    fill_rect(x, y + h * 0.60, x + w, y + h, (110, 168, 96))
+    fill_rect(x + w * 0.12, y + h * 0.30, x + w * 0.88, y + h * 0.72,
+              (238, 228, 196))
+    fill_poly([(x + w * 0.10, y + h * 0.32), (x + w * 0.50, y + h * 0.12),
+               (x + w * 0.90, y + h * 0.32)], (120, 90, 60))
+    for i in range(6):
+        cx = x + w * (0.18 + i * 0.118)
+        fill_rect(cx, y + h * 0.40, cx + w * 0.035, y + h * 0.72,
+                  (210, 198, 160))
+    fill_rect(x + w * 0.46, y + h * 0.52, x + w * 0.54, y + h * 0.72,
+              (90, 70, 50))
+    _tree(x + w * 0.06, y + h * 0.78, h * 0.30)
+    _tree(x + w * 0.94, y + h * 0.78, h * 0.30)
+    fill_rect(x + w * 0.42, y + h * 0.06, x + w * 0.44, y + h * 0.30,
+              (90, 60, 40))
+    fill_rect(x + w * 0.44, y + h * 0.04, x + w * 0.62, y + h * 0.10,
+              (30, 60, 140))
+
+
+def scene_myanmar(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.62, (244, 176, 110), (238, 140, 80))
+    fill_rect(x, y + h * 0.62, x + w, y + h, (120, 172, 96))
+    _shadow(x + w * 0.30, y + h * 0.80, w * 0.44, 4, (82, 124, 64))
+    fill_rect(x + w * 0.10, y + h * 0.36, x + w * 0.46, y + h * 0.78,
+              (232, 220, 192))
+    fill_poly([(x + w * 0.08, y + h * 0.38), (x + w * 0.28, y + h * 0.20),
+               (x + w * 0.48, y + h * 0.38)], (200, 150, 40))
+    _win_grid(x + w * 0.15, y + h * 0.46, 3, 2, w * 0.06, h * 0.07,
+              w * 0.04, h * 0.05, (120, 110, 90), (255, 220, 130))
+    fill_rect(x + w * 0.56, y + h * 0.44, x + w * 0.78, y + h * 0.78,
+              (214, 186, 120))
+    fill_poly([(x + w * 0.54, y + h * 0.46), (x + w * 0.67, y + h * 0.30),
+               (x + w * 0.80, y + h * 0.46)], (178, 120, 30))
+    _blast(x + w * 0.66, y + h * 0.34, h * 0.18)
+    _smoke(x + w * 0.84, y + h * 0.28, h * 0.12)
+    _tree(x + w * 0.90, y + h * 0.80, h * 0.28)
+
+
+def scene_kyiv(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h, (16, 24, 54), (44, 58, 96))
+    for (fx, fy) in ((0.12, 0.16), (0.30, 0.08), (0.52, 0.20), (0.72, 0.10),
+                     (0.88, 0.24), (0.42, 0.30)):
+        circle(x + w * fx, y + h * fy, 1.6, (240, 240, 220))
+    circle(x + w * 0.82, y + h * 0.18, h * 0.10, (238, 230, 200))
+    fill_rect(x + w * 0.08, y + h * 0.46, x + w * 0.24, y + h * 0.86,
+              (24, 32, 62))
+    fill_rect(x + w * 0.28, y + h * 0.34, x + w * 0.46, y + h * 0.86,
+              (34, 44, 78))
+    fill_rect(x + w * 0.52, y + h * 0.52, x + w * 0.66, y + h * 0.86,
+              (24, 32, 62))
+    fill_rect(x + w * 0.70, y + h * 0.40, x + w * 0.90, y + h * 0.86,
+              (34, 44, 78))
+    _win_grid(x + w * 0.11, y + h * 0.52, 2, 3, w * 0.04, h * 0.05,
+              w * 0.03, h * 0.04, (20, 26, 48), (255, 214, 120))
+    _win_grid(x + w * 0.31, y + h * 0.40, 2, 4, w * 0.045, h * 0.05,
+              w * 0.03, h * 0.04, (20, 26, 48), (255, 214, 120))
+    _blast(x + w * 0.58, y + h * 0.30, h * 0.16)
+    for (fx, fy) in ((0.18, 0.28), (0.38, 0.20), (0.64, 0.36)):
+        circle(x + w * fx, y + h * fy, 2.0, (255, 220, 140))
+
+
+def scene_gaza(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.60, (226, 224, 210), (206, 196, 176))
+    fill_rect(x, y + h * 0.60, x + w, y + h, (176, 164, 138))
+    fill_rect(x + w * 0.12, y + h * 0.30, x + w * 0.52, y + h * 0.76,
+              (244, 242, 236))
+    fill_rect(x + w * 0.30, y + h * 0.36, x + w * 0.34, y + h * 0.50,
+              (200, 40, 40))
+    fill_rect(x + w * 0.22, y + h * 0.42, x + w * 0.42, y + h * 0.46,
+              (200, 40, 40))
+    _win_grid(x + w * 0.16, y + h * 0.54, 3, 2, w * 0.05, h * 0.06,
+              w * 0.035, h * 0.04, (120, 110, 90), (180, 170, 150))
+    fill_poly([(x + w * 0.60, y + h * 0.76), (x + w * 0.66, y + h * 0.60),
+               (x + w * 0.72, y + h * 0.76)], (150, 140, 120))
+    fill_poly([(x + w * 0.74, y + h * 0.76), (x + w * 0.80, y + h * 0.66),
+               (x + w * 0.86, y + h * 0.76)], (130, 120, 100))
+    _person(x + w * 0.62, y + h * 0.82, h * 0.24, (50, 50, 56))
+    _person(x + w * 0.72, y + h * 0.82, h * 0.24, (90, 80, 70))
+    _person(x + w * 0.82, y + h * 0.82, h * 0.24, (50, 50, 56))
+    _tree(x + w * 0.92, y + h * 0.78, h * 0.26)
+
+
+def scene_riyadh(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.66, (240, 190, 130), (214, 150, 96))
+    fill_rect(x, y + h * 0.66, x + w, y + h, (196, 164, 110))
+    fill_rect(x + w * 0.08, y + h * 0.40, x + w * 0.24, y + h * 0.82,
+              (150, 140, 130))
+    fill_poly([(x + w * 0.30, y + h * 0.82), (x + w * 0.30, y + h * 0.30),
+               (x + w * 0.38, y + h * 0.12), (x + w * 0.46, y + h * 0.30),
+               (x + w * 0.46, y + h * 0.82)], (120, 130, 150))
+    fill_rect(x + w * 0.54, y + h * 0.50, x + w * 0.70, y + h * 0.82,
+              (170, 150, 130))
+    fill_rect(x + w * 0.76, y + h * 0.58, x + w * 0.92, y + h * 0.82,
+              (140, 130, 120))
+    _win_grid(x + w * 0.32, y + h * 0.40, 2, 4, w * 0.04, h * 0.05,
+              w * 0.03, h * 0.04, (80, 88, 100), (255, 220, 140))
+    fill_poly([(x + w * 0.60, y + h * 0.16), (x + w * 0.86, y + h * 0.34),
+               (x + w * 0.84, y + h * 0.38), (x + w * 0.58, y + h * 0.20)],
+              (240, 240, 230))
+    _blast(x + w * 0.88, y + h * 0.38, h * 0.14)
+
+
+def scene_blackfriday(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.55, (70, 90, 150), (120, 140, 190))
+    fill_rect(x, y + h * 0.55, x + w, y + h, (90, 80, 74))
+    fill_rect(x + w * 0.08, y + h * 0.30, x + w * 0.92, y + h * 0.78,
+              (240, 230, 210))
+    fill_poly([(x + w * 0.08, y + h * 0.30), (x + w * 0.92, y + h * 0.30),
+               (x + w * 0.86, y + h * 0.44), (x + w * 0.14, y + h * 0.44)],
+              (176, 30, 36))
+    fill_rect(x + w * 0.16, y + h * 0.50, x + w * 0.40, y + h * 0.78,
+              (90, 110, 150))
+    fill_rect(x + w * 0.48, y + h * 0.50, x + w * 0.60, y + h * 0.78,
+              (60, 80, 120))
+    fill_rect(x + w * 0.66, y + h * 0.50, x + w * 0.84, y + h * 0.78,
+              (120, 140, 180))
+    fill_rect(x + w * 0.22, y + h * 0.56, x + w * 0.34, y + h * 0.70,
+              (255, 220, 130))
+    for (fx, fy, cc) in ((0.16, 0.14, (255, 210, 90)), (0.38, 0.10, (90, 200, 120)),
+                         (0.60, 0.16, (240, 120, 120)), (0.82, 0.12, (120, 180, 240))):
+        fill_rect(x + w * fx, y + h * fy, x + w * fx + 4, y + h * fy + 3, cc)
+
+
+def scene_entebbe(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.60, (190, 224, 200), (228, 238, 220))
+    fill_rect(x, y + h * 0.60, x + w, y + h, (110, 170, 100))
+    fill_rect(x + w * 0.10, y + h * 0.32, x + w * 0.58, y + h * 0.78,
+              (240, 240, 236))
+    fill_rect(x + w * 0.30, y + h * 0.38, x + w * 0.34, y + h * 0.52,
+              (40, 140, 80))
+    fill_rect(x + w * 0.22, y + h * 0.44, x + w * 0.42, y + h * 0.48,
+              (40, 140, 80))
+    _win_grid(x + w * 0.14, y + h * 0.56, 3, 1, w * 0.06, h * 0.08,
+              w * 0.04, h * 0.04, (120, 110, 90), (170, 220, 240))
+    fill_rect(x + w * 0.64, y + h * 0.44, x + w * 0.70, y + h * 0.62,
+              (200, 220, 240))
+    fill_rect(x + w * 0.62, y + h * 0.38, x + w * 0.72, y + h * 0.44,
+              (150, 170, 190))
+    circle(x + w * 0.82, y + h * 0.30, h * 0.10, (255, 220, 120))
+    _tree(x + w * 0.88, y + h * 0.78, h * 0.28)
+    _person(x + w * 0.60, y + h * 0.82, h * 0.22, (240, 240, 236))
+
+
+def scene_falklands(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.55, (180, 210, 232), (224, 234, 244))
+    fill_rect(x, y + h * 0.55, x + w, y + h, (70, 130, 170))
+    fill_rect(x + w * 0.06, y + h * 0.62, x + w * 0.94, y + h * 0.66,
+              (240, 240, 230))
+    fill_rect(x + w * 0.30, y + h * 0.40, x + w * 0.70, y + h * 0.62,
+              (200, 90, 50))
+    fill_rect(x + w * 0.34, y + h * 0.30, x + w * 0.44, y + h * 0.40,
+              (160, 70, 40))
+    fill_rect(x + w * 0.58, y + h * 0.22, x + w * 0.62, y + h * 0.40,
+              (120, 120, 120))
+    fill_rect(x + w * 0.56, y + h * 0.16, x + w * 0.64, y + h * 0.22,
+              (240, 80, 60))
+    for i in range(5):
+        fill_rect(x + w * (0.10 + i * 0.17), y + h * 0.72,
+                  x + w * (0.22 + i * 0.17), y + h * 0.75,
+                  (240, 245, 250))
+    fill_rect(x + w * 0.12, y + h * 0.84, x + w * 0.30, y + h * 0.87,
+              (240, 245, 250))
+
+
+def scene_crete(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.50, (150, 200, 235), (205, 228, 242))
+    fill_rect(x, y + h * 0.50, x + w, y + h, (60, 140, 190))
+    fill_rect(x + w * 0.06, y + h * 0.66, x + w * 0.30, y + h * 0.78,
+              (190, 180, 140))
+    fill_poly([(x + w * 0.30, y + h * 0.78), (x + w * 0.62, y + h * 0.78),
+               (x + w * 0.56, y + h * 0.62), (x + w * 0.36, y + h * 0.62)],
+              (240, 110, 40))
+    fill_rect(x + w * 0.44, y + h * 0.46, x + w * 0.50, y + h * 0.62,
+              (240, 240, 235))
+    fill_rect(x + w * 0.42, y + h * 0.42, x + w * 0.52, y + h * 0.46,
+              (240, 240, 235))
+    circle(x + w * 0.80, y + h * 0.72, h * 0.10, (240, 90, 60))
+    circle(x + w * 0.80, y + h * 0.72, h * 0.055, (240, 245, 250))
+    for i in range(4):
+        fill_rect(x + w * (0.08 + i * 0.22), y + h * 0.84,
+                  x + w * (0.20 + i * 0.22), y + h * 0.87,
+                  (220, 235, 245))
+    circle(x + w * 0.84, y + h * 0.22, h * 0.09, (255, 224, 130))
+
+
+def scene_macys(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.62, (170, 200, 232), (226, 234, 242))
+    fill_rect(x, y + h * 0.62, x + w, y + h, (110, 108, 104))
+    fill_rect(x + w * 0.06, y + h * 0.34, x + w * 0.22, y + h * 0.80,
+              (120, 130, 150))
+    fill_rect(x + w * 0.76, y + h * 0.28, x + w * 0.94, y + h * 0.80,
+              (140, 120, 110))
+    _win_grid(x + w * 0.09, y + h * 0.40, 2, 4, w * 0.04, h * 0.05,
+              w * 0.03, h * 0.04, (70, 78, 92), (255, 220, 130))
+    ellipse(x + w * 0.50, y + h * 0.34, w * 0.20, h * 0.16, (214, 60, 50))
+    ellipse(x + w * 0.44, y + h * 0.30, w * 0.05, h * 0.07, (214, 60, 50))
+    ellipse(x + w * 0.56, y + h * 0.30, w * 0.05, h * 0.07, (214, 60, 50))
+    circle(x + w * 0.46, y + h * 0.32, 2.0, (255, 255, 255))
+    circle(x + w * 0.54, y + h * 0.32, 2.0, (255, 255, 255))
+    for (fx, fy, cc) in ((0.30, 0.20, (255, 210, 90)), (0.66, 0.16, (90, 200, 120)),
+                         (0.72, 0.44, (240, 120, 120)), (0.28, 0.48, (120, 180, 240))):
+        fill_rect(x + w * fx, y + h * fy, x + w * fx + 4, y + h * fy + 3, cc)
+    _person(x + w * 0.36, y + h * 0.84, h * 0.20, (40, 60, 120))
+    _person(x + w * 0.46, y + h * 0.84, h * 0.20, (120, 40, 40))
+    _person(x + w * 0.56, y + h * 0.84, h * 0.20, (40, 100, 60))
+    _person(x + w * 0.66, y + h * 0.84, h * 0.20, (40, 60, 120))
+
+
+def scene_peru(x, y, w, h):
+    vgrad_rect(x, y, x + w, y + h * 0.55, (180, 210, 235), (232, 236, 240))
+    fill_poly([(x, y + h * 0.80), (x + w * 0.30, y + h * 0.22),
+               (x + w * 0.58, y + h * 0.80)], (110, 140, 90))
+    fill_poly([(x + w * 0.40, y + h * 0.80), (x + w * 0.72, y + h * 0.30),
+               (x + w, y + h * 0.80)], (90, 120, 76))
+    fill_poly([(x + w * 0.24, y + h * 0.34), (x + w * 0.30, y + h * 0.22),
+               (x + w * 0.36, y + h * 0.34)], (245, 245, 240))
+    fill_poly([(x + w * 0.66, y + h * 0.40), (x + w * 0.72, y + h * 0.30),
+               (x + w * 0.78, y + h * 0.40)], (245, 245, 240))
+    fill_rect(x, y + h * 0.80, x + w, y + h, (96, 130, 84))
+    fill_rect(x + w * 0.36, y + h * 0.52, x + w * 0.60, y + h * 0.62,
+              (200, 60, 50))
+    fill_rect(x + w * 0.60, y + h * 0.54, x + w * 0.66, y + h * 0.60,
+              (200, 60, 50))
+    fill_rect(x + w * 0.20, y + h * 0.50, x + w * 0.78, y + h * 0.53,
+              (120, 120, 120))
+    circle(x + w * 0.48, y + h * 0.50, 2.5, (60, 60, 60))
+    _blast(x + w * 0.48, y + h * 0.68, h * 0.10, core=(255, 230, 140))
+    _tree(x + w * 0.12, y + h * 0.86, h * 0.24)
+    _tree(x + w * 0.88, y + h * 0.86, h * 0.24)
+
+
+SCENES = {
+    "kunar": scene_kunar, "taipei": scene_taipei,
+    "melbourne": scene_melbourne, "myanmar": scene_myanmar,
+    "kyiv": scene_kyiv, "gaza": scene_gaza, "riyadh": scene_riyadh,
+    "blackfriday": scene_blackfriday, "entebbe": scene_entebbe,
+    "falklands": scene_falklands, "crete": scene_crete,
+    "macys": scene_macys, "peru": scene_peru,
+}
+
+# ------------------------------------------------------------------ map
+# Coarse equirectangular continents (lon, lat), regions in distinct soft
+# colours on a blue ocean, 13 numbered red pins on land.
+
+
+def _lonlat(x0, y0, x1, y1, lon, lat):
+    px = x0 + (lon + 168.0) / 360.0 * (x1 - x0)
+    py = y0 + (78.0 - lat) / 134.0 * (y1 - y0)
+    return (px, py)
+
+
 CONTINENTS = [
-    ((178, 222, 158), [(0.03, 0.18), (0.10, 0.06), (0.20, 0.08),
-                       (0.26, 0.16), (0.24, 0.28), (0.18, 0.34),
-                       (0.12, 0.42), (0.06, 0.38), (0.02, 0.28)]),  # N America
-    ((190, 225, 170), [(0.27, 0.05), (0.31, 0.04), (0.32, 0.10),
-                       (0.28, 0.12)]),                              # Greenland
-    ((215, 228, 130), [(0.20, 0.48), (0.26, 0.44), (0.30, 0.52),
-                       (0.28, 0.66), (0.24, 0.76), (0.20, 0.66)]),  # S America
-    ((215, 228, 130), [(0.285, 0.79), (0.305, 0.785), (0.31, 0.815),
-                       (0.29, 0.825)]),                              # Falklands
-    ((196, 178, 228), [(0.44, 0.16), (0.50, 0.10), (0.55, 0.14),
-                       (0.53, 0.22), (0.47, 0.24), (0.43, 0.20)]),  # Europe
-    ((196, 178, 228), [(0.435, 0.125), (0.455, 0.12), (0.46, 0.165),
-                       (0.44, 0.175)]),                              # UK
-    ((250, 196, 130), [(0.46, 0.30), (0.54, 0.28), (0.58, 0.36),
-                       (0.55, 0.50), (0.50, 0.58), (0.46, 0.46)]),  # Africa
-    ((250, 196, 130), [(0.585, 0.52), (0.605, 0.51), (0.61, 0.58),
-                       (0.59, 0.59)]),                               # Madagascar
-    ((252, 228, 130), [(0.56, 0.10), (0.72, 0.06), (0.86, 0.12),
-                       (0.88, 0.24), (0.78, 0.34), (0.66, 0.32),
-                       (0.58, 0.24)]),                               # Asia
-    ((140, 215, 200), [(0.74, 0.42), (0.78, 0.40), (0.79, 0.46),
-                       (0.75, 0.48)]),                               # SE Asia
-    ((140, 215, 200), [(0.80, 0.44), (0.83, 0.43), (0.84, 0.48),
-                       (0.81, 0.49)]),
-    ((252, 228, 130), [(0.88, 0.15), (0.90, 0.14), (0.91, 0.22),
-                       (0.89, 0.235)]),                              # Japan
-    ((248, 178, 196), [(0.82, 0.62), (0.90, 0.60), (0.94, 0.66),
-                       (0.90, 0.74), (0.83, 0.72)]),                 # Australia
-    ((248, 178, 196), [(0.95, 0.74), (0.965, 0.73), (0.97, 0.78),
-                       (0.95, 0.79)]),                               # New Zealand
+    ([(-168, 66), (-150, 70), (-135, 70), (-125, 71), (-115, 73), (-100, 73),
+      (-95, 80), (-85, 70), (-80, 73), (-70, 62), (-75, 45), (-80, 32),
+      (-84, 30), (-97, 26), (-105, 20), (-95, 16), (-87, 13), (-92, 15),
+      (-100, 18), (-110, 24), (-125, 40), (-125, 49), (-140, 60),
+      (-155, 58)], (207, 224, 174)),
+    ([(-55, 60), (-45, 60), (-30, 68), (-20, 70), (-30, 76), (-55, 76),
+      (-60, 70)], (220, 228, 200)),
+    ([(-80, 10), (-75, 5), (-80, -5), (-85, -15), (-75, -20), (-70, -30),
+      (-65, -40), (-70, -52), (-65, -55), (-55, -35), (-48, -28),
+      (-40, -20), (-35, -8), (-40, -3), (-50, 0), (-60, 5), (-70, 10)],
+     (238, 217, 164)),
+    ([(-10, 36), (-10, 43), (-2, 48), (0, 51), (5, 53), (8, 57), (10, 59),
+      (18, 56), (21, 55), (28, 59), (30, 70), (40, 68), (45, 68), (40, 60),
+      (35, 55), (30, 46), (28, 41), (23, 36), (19, 40), (12, 44), (8, 44),
+      (3, 43), (-2, 37), (-9, 37)], (232, 198, 214)),
+    ([(-6, 35), (-10, 31), (-15, 27), (-17, 15), (-12, 8), (-8, 5), (0, 6),
+      (9, 4), (13, -2), (12, -10), (13, -18), (18, -28), (20, -35),
+      (28, -33), (32, -29), (36, -22), (40, -15), (42, -10), (46, -2),
+      (51, 2), (51, 11), (44, 11), (40, 15), (38, 20), (35, 28), (33, 31),
+      (25, 32), (19, 30), (11, 34), (10, 37)], (244, 226, 158)),
+    ([(30, 70), (45, 68), (60, 69), (70, 72), (80, 73), (90, 75), (110, 77),
+      (130, 72), (150, 70), (170, 66), (178, 65), (170, 60), (162, 58),
+      (158, 52), (150, 45), (142, 40), (140, 35), (135, 33), (130, 30),
+      (127, 35), (122, 38), (120, 32), (115, 23), (110, 20), (105, 10),
+      (100, 8), (98, 15), (95, 20), (90, 22), (85, 20), (80, 15), (76, 10),
+      (72, 20), (66, 25), (60, 25), (55, 26), (52, 28), (48, 30), (44, 29),
+      (40, 31), (36, 36), (33, 31), (30, 36), (28, 41), (30, 46), (35, 55),
+      (40, 60)], (207, 227, 192)),
+    ([(114, -22), (114, -30), (115, -35), (120, -34), (124, -33), (129, -32),
+      (132, -32), (135, -35), (138, -35), (140, -38), (145, -38), (150, -37),
+      (153, -32), (153, -27), (150, -23), (146, -19), (142, -15), (142, -11),
+      (137, -12), (135, -15), (132, -12), (130, -13), (126, -14), (122, -17),
+      (118, -20)], (227, 211, 168)),
+    ([(-5, 50), (-3, 53), (-5, 56), (-2, 58), (0, 53), (1, 51)],
+     (232, 198, 214)),
+    ([(130, 31), (132, 33), (135, 34), (138, 35), (140, 38), (141, 41),
+      (142, 44), (140, 40), (137, 37), (133, 34)], (207, 227, 192)),
+    ([(167, -45), (170, -42), (174, -39), (176, -38), (174, -41), (170, -44)],
+     (227, 211, 168)),
 ]
-PINS = [(1, 0.68, 0.22), (2, 0.83, 0.26), (3, 0.88, 0.70),
-        (4, 0.72, 0.30), (5, 0.50, 0.17), (6, 0.545, 0.27),
-        (7, 0.58, 0.30), (8, 0.10, 0.24), (9, 0.52, 0.44),
-        (10, 0.297, 0.805), (11, 0.52, 0.25), (12, 0.135, 0.285),
-        (13, 0.23, 0.60)]
+
+# (number, lon, lat) -- 13 pictured stories. Pin 12 is offset a touch from
+# pin 8 so both New York pins stay visible.
+PINS = [
+    (1, 71, 34.5), (2, 121, 25), (3, 145, -37.8), (4, 95.5, 20.5),
+    (5, 30.5, 50.4), (6, 34.5, 31.5), (7, 46.7, 24.6), (8, -74, 40.7),
+    (9, 32.5, 0.05), (10, -59, -51.7), (11, 25, 35.3), (12, -71, 41.5),
+    (13, -77, -12),
+]
 
 
-def draw_map(cv, x, y, w, h):
-    cv.fill_rect(x, y, x + w, y + h, (168, 208, 236))
-    for col, pts in CONTINENTS:
-        cv.poly([(x + u * w, y + v * h) for (u, v) in pts], col)
-    for (n, u, v) in PINS:
-        px, py = x + u * w, y + v * h
-        cv.circle(px, py, 7.5, (178, 30, 28))
-        cv.circle(px, py, 7.5, (178, 30, 28))
-        s = str(n)
-        cap = 7.5 if n < 10 else 6.5
-        draw_centered(cv, px, py + cap / 2 - 0.5, cap, (255, 255, 255), s,
-                      bold=True)
-
-# ---------------------------------------------------------------- panels
-DEBUG = bool(os.environ.get("FIX9_DEBUG"))
-
-
-def stat_tag(cv, x, y, w, text, cap=8.5):
-    """White tag with red border, top-right inside a panel."""
-    while text_width(text, cap) > w - 40 and cap > 6.5:
-        cap -= 0.5
-    tw = text_width(text, cap)
-    bx = x + w - 6 - tw - 10
-    cv.fill_rect(bx, y, bx + tw + 10, y + 14, (255, 255, 255))
-    cv.frame(bx, y, bx + tw + 10, y + 14, RED, 1.2)
-    draw_text(cv, bx + 5, y + 11, cap, RED, text, bold=True)
+def draw_map(x0, y0, x1, y1):
+    fill_rect(x0, y0, x1, y1, (168, 200, 224))
+    for pts, col in CONTINENTS:
+        fill_poly([_lonlat(x0, y0, x1, y1, lo, la) for (lo, la) in pts], col)
+    for num, lon, lat in PINS:
+        px, py = _lonlat(x0, y0, x1, y1, lon, lat)
+        r = 8 if num >= 10 else 7
+        # keep the whole pin (circle + number) inside the map rect
+        px = min(max(px, x0 + r + 2), x1 - r - 2)
+        py = min(max(py, y0 + r + 2), y1 - r - 2)
+        circle(px, py, r, (192, 32, 32))
+        circle(px, py, r, (192, 32, 32))
+        s = str(num)
+        tw = measure(s, BOLD, 8)
+        draw_text(px - tw / 2.0, py + 2.8, s, BOLD, 8, (255, 255, 255))
 
 
-def badge(cv, cx, cy, num, r=11.0):
-    cv.circle(cx, cy, r, RED)
+# ------------------------------------------------------------------ chrome
+def draw_chip(x, y, text, size, fg, bg, border):
+    """A small labelled chip: text with padding, top-left at (x, y)."""
+    w = measure(text, BOLD, size, 0.4) + 12
+    h = size + 7
+    fill_rect(x, y, x + w, y + h, bg)
+    stroke_rect(x, y, x + w, y + h, border, 1)
+    draw_text(x + 6, y + size * 0.70 + 3.5, text, BOLD, size, fg, 0.4)
+    return w
+
+
+def draw_badge(cx, cy, r, num, size):
+    circle(cx, cy, r, (192, 32, 32))
     s = str(num)
-    cap = 11.0 if num < 10 else 9.0
-    draw_centered(cv, cx, cy + cap / 2 - 0.5, cap, (255, 255, 255), s,
-                  bold=True)
+    tw = measure(s, BOLD, size)
+    draw_text(cx - tw / 2.0, cy + size * 0.35, s, BOLD, size,
+              (255, 255, 255))
 
 
-def wrap_labeled(text, label_w, kw, cap):
-    """Wrap where the first line leaves room for a label."""
-    words = text.split(" ")
-    lines, cur, first = [], "", True
-    for wd in words:
-        avail = kw - label_w if first else kw
-        trial = wd if not cur else cur + " " + wd
-        if text_width(trial, cap) <= avail or not cur:
-            cur = trial
-        else:
+def _diag_log(msg):
+    sys.stderr.write(msg + "\n")
+
+
+# ------------------------------------------------------------------ layout
+MX = 12
+
+
+def draw_top():
+    w = measure(TOP_STRIP, BOLD, 10.5, 0.3)
+    draw_text((W - w) / 2.0, 14, TOP_STRIP, BOLD, 10.5, INK, 0.3)
+    hline(MX, W - MX, 20, INK, 1)
+    # masthead: light Didone, fitted to the page width
+    size = 60.0
+    w = measure(MASTHEAD, DIDONE, size, 1.0)
+    size = min(80.0, 60.0 * 954.0 / w)
+    w = measure(MASTHEAD, DIDONE, size, 1.0)
+    _diag_log("masthead size=%.1f width=%.1f" % (size, w))
+    draw_text((W - w) / 2.0, 78, MASTHEAD, DIDONE, size, INK, 1.0)
+    hline(MX, W - MX, 90, INK, 1)
+    w = measure(SUBHEAD, REG, 15)
+    draw_text((W - w) / 2.0, 110, SUBHEAD, REG, 15, RED)
+    # region chips, centred as a row
+    widths = []
+    total = 0
+    for name, n in CHIPS:
+        t = "%s %d" % (name, n)
+        tw = measure(t, BOLD, 10.5, 0.4) + 14
+        widths.append(tw)
+        total += tw
+    total += 6 * (len(CHIPS) - 1)
+    x = (W - total) / 2.0
+    for (name, n), tw in zip(CHIPS, widths):
+        fill_rect(x, 116, x + tw, 134, REGION[name])
+        t = "%s %d" % (name, n)
+        draw_text(x + 7, 116 + 10.5 * 0.70 + 3.5, t, BOLD, 10.5,
+                  (255, 255, 255), 0.4)
+        x += tw + 6
+    # UTC strip: bold label, regular items
+    fill_rect(MX, 138, W - MX, 156, NAVY)
+    _utc_label = "SATURDAY IN UTC  "
+    _utc_rest = ("01:24 Missile down \u2022 04:33 Kunar blast \u2022 06:29 "
+                 "Drones hit Kyiv \u2022 09:42 Myanmar strike \u2022 11:30 "
+                 "Bridge hit \u2022 13:20 Albanian landslides")
+    w = (measure(_utc_label, BOLD, 12)
+         + measure(_utc_rest, REG, 12))
+    _diag_log("utc width=%.1f" % w)
+    _ux = (W - w) / 2.0
+    draw_text(_ux, 152, _utc_label, BOLD, 12, CREAM_TXT)
+    draw_text(_ux + measure(_utc_label, BOLD, 12), 152, _utc_rest, REG, 12,
+              CREAM_TXT)
+
+
+def _wrap_wim(why, maxw):
+    """Wrap "WHY IT MATTERS: <why>" with the label in bold, rest regular.
+
+    Returns lines of (text, bold_prefix_len): the first line starts with
+    the bold label, later lines are all regular.
+    """
+    words = [("WHY", True), ("IT", True), ("MATTERS:", True)]
+    words += [(wd, False) for wd in why.split(" ")]
+    lines = []
+    cur = []
+    cur_w = 0.0
+    for wd, bold in words:
+        ww = measure(wd, BOLD if bold else REG, 10.5)
+        sp = measure(" ", REG, 10.5) if cur else 0.0
+        if cur and cur_w + sp + ww > maxw:
             lines.append(cur)
-            cur, first = wd, False
+            cur = [(wd, bold)]
+            cur_w = ww
+        else:
+            cur.append((wd, bold))
+            cur_w += sp + ww
     if cur:
         lines.append(cur)
     return lines
 
 
-def draw_why(cv, x, y_top, kw, cap, text):
-    label = "WHY IT MATTERS: "
-    lw = text_width(label, cap)
-    lines = wrap_labeled(text, lw, kw, cap)
-    lh = cap * 1.18
+def _draw_wim(x, y_top, why, maxw):
     y = y_top
-    for i, ln in enumerate(lines):
-        if i == 0:
-            draw_text(cv, x, y + cap, cap, RED, label, bold=True)
-            draw_text(cv, x + lw, y + cap, cap, INK, ln)
-        else:
-            draw_text(cv, x, y + cap, cap, INK, ln)
-        y += lh
+    for ln in _wrap_wim(why, maxw):
+        pen = float(x)
+        for wd, bold in ln:
+            st = BOLD if bold else REG
+            col = RED if bold else INK
+            draw_text(pen, y + 10.5 * 0.70, wd, st, 10.5, col)
+            pen += measure(wd, st, 10.5) + measure(" ", REG, 10.5)
+        y += 12.5
     return y
 
 
-def stack_height(blocks):
-    """blocks: list of (n_lines, line_height). Returns total height."""
-    return sum(n * lh for (n, lh) in blocks)
+def draw_hero(x, y0, hero, idx):
+    place, field, chip, head, deck, why, src, kind = hero
+    w = 244
+    h = 206
+    stroke_rect(x, y0, x + w, y0 + h, INK, 1)
+    SCENES[kind](x + 2, y0 + 2, w - 4, 54)
+    draw_badge(x + 13, y0 + 13, 11, idx + 1, 12)
+    cw = measure(chip, BOLD, 10, 0.4) + 12
+    cx = x + w - 2 - 3 - cw
+    fill_rect(cx, y0 + 5, cx + cw, y0 + 5 + 17, PAPER2)
+    stroke_rect(cx, y0 + 5, cx + cw, y0 + 5 + 17, RED, 1)
+    draw_text(cx + 6, y0 + 5 + 10 * 0.70 + 3.5, chip, BOLD, 10, RED, 0.4)
+    ix = x + 5
+    iw = w - 10
+    draw_text(ix, y0 + 74, "%s \u2022 %s" % (place, field), BOLD, 11, RED, 0.4)
+    lines = wrap_text(head, BOLD, 24, iw)
+    dlines = wrap_text(deck, REG, 11.5, iw)
+    wlines = _wrap_wim(why, iw)
+    # spread any slack evenly so a short panel stays airy instead of
+    # leaving one big gap above the source line
+    content = (len(lines) * 27 + 3 + len(dlines) * 13.5 + 3
+               + len(wlines) * 12.5)
+    slack = max(0.0, (y0 + 192) - (y0 + 80 + content))
+    g1 = 3 + slack * 0.4
+    g2 = 3 + slack * 0.4
+    y = draw_lines(ix, y0 + 80, lines, BOLD, 24, INK, 27)
+    y = draw_lines(ix, y + g1, dlines, REG, 11.5, INK, 13.5)
+    y = _draw_wim(ix, y + g2, why, iw)
+    draw_text(ix, y0 + h - 4, src, BOLD, 10, RED, 0.4)
+    _diag_log("hero %d head=%d deck=%d bottom=%.1f" %
+              (idx + 1, len(lines), len(dlines), y))
 
 
-def hero_panel(cv, x, y, w, h, hero):
-    cv.fill_rect(x, y, x + w, y + h, PAPER)
-    cv.frame(x, y, x + w, y + h, (40, 36, 30), 1.5)
-    ill_h = 66
-    SCENES[hero["scene"]](cv, x + 2, y + 2, w - 4, ill_h)
-    badge(cv, x + 14, y + 14, hero["num"])
-    stat_tag(cv, x, y + 6, w, hero["stat"])
-    kx, kw = x + 6, w - 12
-    kc = fit_cap(hero["kicker"], 9.5, kw)
-    draw_text(cv, kx, y + ill_h + 14, kc, RED, hero["kicker"], bold=True)
-    # adaptive stack: headline (bold) + body + WHY must end above source
-    top = y + ill_h + 20
-    bottom = y + h - 16
-    hc, bc, wc = 19.5, 10.0, 9.5
-    while True:
-        hl = wrap(hero["headline"], kw, hc)
-        bl = wrap(hero["body"], kw, bc)
-        wl = wrap_labeled(hero["why"],
-                          text_width("WHY IT MATTERS: ", wc), kw, wc)
-        total = (len(hl) * hc * 1.10 + 3 + len(bl) * bc * 1.15 + 3
-                 + len(wl) * wc * 1.18)
-        if total <= bottom - top or (hc <= 16.0 and bc <= 8.5):
-            break
-        hc -= 0.5
-        bc -= 0.5
-        wc -= 0.5
-    if DEBUG:
-        print("hero %d caps h=%.1f b=%.1f w=%.1f lines %d/%d/%d total %.1f "
-              "avail %.1f" % (hero["num"], hc, bc, wc, len(hl), len(bl),
-                              len(wl), total, bottom - top))
-    yy = top
-    for ln in hl:
-        draw_text(cv, kx, yy + hc, hc, INK, ln, bold=True)
-        yy += hc * 1.10
-    yy += 3
-    for ln in bl:
-        draw_text(cv, kx, yy + bc, bc, INK, ln)
-        yy += bc * 1.15
-    yy += 3
-    draw_why(cv, kx, yy, kw, wc, hero["why"])
-    sc = fit_cap(hero["source"], 10.0, kw)
-    draw_text(cv, kx, y + h - 6, sc, RED, hero["source"], bold=True)
+def draw_sidebar(x, y0):
+    w = 244
+    h = 206
+    fill_rect(x, y0, x + w, y0 + 20, RED)
+    t = "THE DAY IN NUMBERS"
+    tw = measure(t, BOLD, 13, 0.4)
+    draw_text(x + (w - tw) / 2.0, y0 + 13 * 0.70 + 3.5, t, BOLD, 13,
+              (255, 255, 255), 0.4)
+    fill_rect(x, y0 + 20, x + w, y0 + h, NAVY)
+    stroke_rect(x, y0, x + w, y0 + h, INK, 1)
+    for i, (num, label) in enumerate(NUMBERS):
+        ey = y0 + 20 + i * 31
+        draw_text(x + 8, ey + 15, num, BOLD, 20, GOLD)
+        draw_text(x + 8, ey + 27, label, REG, 10, CREAM_TXT)
 
 
-def medium_panel(cv, x, y, w, h, med):
-    cv.fill_rect(x, y, x + w, y + h, PAPER)
-    cv.frame(x, y, x + w, y + h, (40, 36, 30), 1.5)
-    ill_h = 44 if h <= 150 else 52
-    SCENES[med["scene"]](cv, x + 2, y + 2, w - 4, ill_h)
-    badge(cv, x + 12, y + 12, med["num"], r=10.0)
-    stat_tag(cv, x, y + 5, w, med["stat"], cap=8.0)
-    kx, kw = x + 6, w - 12
-    kc = fit_cap(med["kicker"], 8.5, kw)
-    draw_text(cv, kx, y + ill_h + 12, kc, RED, med["kicker"], bold=True)
-    top = y + ill_h + 16
-    bottom = y + h - 12
-    hc, bc = 12.5, 9.5
-    while True:
-        hl = wrap(med["headline"], kw, hc)
-        bl = wrap(med["body"], kw, bc)
-        total = len(hl) * hc * 1.14 + 2 + len(bl) * bc * 1.18
-        if total <= bottom - top or (hc <= 10.5 and bc <= 8.0):
-            break
-        hc -= 0.5
-        bc -= 0.5
-    if DEBUG:
-        print("med %d caps h=%.1f b=%.1f lines %d/%d total %.1f avail %.1f"
-              % (med["num"], hc, bc, len(hl), len(bl), total, bottom - top))
-    yy = top
-    for ln in hl:
-        draw_text(cv, kx, yy + hc, hc, INK, ln, bold=True)
-        yy += hc * 1.14
-    yy += 2
-    for ln in bl:
-        draw_text(cv, kx, yy + bc, bc, INK, ln)
-        yy += bc * 1.18
-    sc = fit_cap(med["source"], 9.0, kw)
-    draw_text(cv, kx, y + h - 5, sc, RED, med["source"], bold=True)
+def draw_medium(x, y0, med):
+    num, place, field, chip, head, deck, src, kind = med
+    w = 194
+    h = 142
+    stroke_rect(x, y0, x + w, y0 + h, INK, 1)
+    SCENES[kind](x + 2, y0 + 2, w - 4, 42)
+    draw_badge(x + 11, y0 + 11, 10, num, 11)
+    cw = measure(chip, BOLD, 9, 0.4) + 12
+    cx = x + w - 2 - 3 - cw
+    fill_rect(cx, y0 + 5, cx + cw, y0 + 5 + 16, PAPER2)
+    stroke_rect(cx, y0 + 5, cx + cw, y0 + 5 + 16, RED, 1)
+    draw_text(cx + 6, y0 + 5 + 9 * 0.70 + 3.5, chip, BOLD, 9, RED, 0.4)
+    ix = x + 5
+    iw = w - 10
+    draw_text(ix, y0 + 56, "%s \u2022 %s" % (place, field), BOLD, 10, RED, 0.4)
+    lines = wrap_text(head, BOLD, 14.5, iw)
+    y = draw_lines(ix, y0 + 62, lines, BOLD, 14.5, INK, 17.5)
+    dlines = wrap_text(deck, REG, 10, iw)
+    y = draw_lines(ix, y + 3, dlines, REG, 10, INK, 12.5)
+    draw_text(ix, y0 + 138, src, BOLD, 9, RED, 0.4)
+    _diag_log("med %d head=%d deck=%d bottom=%.1f %s" %
+              (num, len(lines), len(dlines), y, lines))
 
 
-def sidebar(cv, x, y, w, h):
-    cv.fill_rect(x, y, x + w, y + h, NAVY)
-    cv.frame(x, y, x + w, y + h, (40, 36, 30), 1.5)
-    cv.fill_rect(x, y, x + w, y + 20, RED)
-    hc = fit_cap("THE DAY IN NUMBERS", 11.5, w - 8)
-    draw_centered(cv, x + w / 2, y + 15.5, hc, (255, 255, 255),
-                  "THE DAY IN NUMBERS", bold=True)
-    yy = y + 22
-    pitch = (h - 22) / 6.0
-    for (big, label) in NUMBERS:
-        bc = fit_cap(big, 18.0, w - 12)
-        draw_text(cv, x + 8, yy + bc, bc, (255, 205, 90), big, bold=True)
-        lc = fit_cap(label, 9.0, w - 16)
-        draw_text(cv, x + 8, yy + bc + lc + 2, lc, (255, 255, 255), label)
-        yy += pitch
+def draw_also(y0):
+    h = 228
+    fill_rect(MX, y0, W - MX, y0 + 13, RED)
+    t = "ALSO ON SATURDAY 28 NOVEMBER \u2014 31 MORE STORIES, BY REGION"
+    tw = measure(t, BOLD, 11, 0.4)
+    draw_text(MX + 6, y0 + 11 * 0.70 + 2.5, t, BOLD, 11, (255, 255, 255), 0.4)
+    stroke_rect(MX, y0, W - MX, y0 + h, INK, 1)
+    left = ALSO[:16]
+    right = ALSO[16:]
+    pitch = (h - 13) / 16.0
+    for col_i, items in enumerate((left, right)):
+        cx = MX + col_i * 508
+        for ri, (num, region, city, text, src) in enumerate(items):
+            ry = y0 + 13 + ri * pitch
+            fill_rect(cx, ry, cx + 492, ry + pitch, tint(REGION[region]))
+            bw = 17
+            fill_rect(cx, ry, cx + bw, ry + pitch, REGION[region])
+            s = str(num)
+            tw = measure(s, BOLD, 8.5)
+            draw_text(cx + (bw - tw) / 2.0, ry + 10.4, s, BOLD, 8.5,
+                      (255, 255, 255))
+            tx = cx + bw + 5
+            draw_text(tx, ry + 9.9, city + ": ", BOLD, 12, INK)
+            cw = measure(city + ": ", BOLD, 12)
+            draw_text(tx + cw, ry + 9.9,
+                      text + " (" + src + ")", REG, 12, INK)
 
 
-def also_section(cv, y0, y1):
-    cv.fill_rect(10, y0, 1014, y0 + 16, RED)
-    hc = fit_cap("ALSO ON SATURDAY 28 NOVEMBER - 31 MORE STORIES, BY REGION",
-                 11.0, 990)
-    draw_text(cv, 14, y0 + 12.5, hc, (255, 255, 255),
-              "ALSO ON SATURDAY 28 NOVEMBER - 31 MORE STORIES, BY REGION",
-              bold=True)
-    rows_y, rows_h = y0 + 18, y1 - (y0 + 18)
-    rh = rows_h / 16.0
-    left, right = ALSO[:16], ALSO[16:]
-    for col_x, items in ((10, left), (517, right)):
-        for i, (num, region, text) in enumerate(items):
-            ry = rows_y + i * rh
-            cv.fill_rect(col_x, ry, col_x + 497, ry + rh,
-                         mix(region, CREAM, 0.84))
-            cv.fill_rect(col_x, ry, col_x + 4, ry + rh, region)
-            cv.fill_rect(col_x + 6, ry + 0.5, col_x + 20, ry + rh - 0.5,
-                         region)
-            ns = str(num)
-            nc = 7.5 if num < 10 else 7.0
-            draw_centered(cv, col_x + 13, ry + rh / 2 + nc / 2 - 0.5, nc,
-                          (255, 255, 255), ns, bold=True)
-            tc = fit_cap(text, 8.2, 497 - 28, min_cap=6.5)
-            draw_text(cv, col_x + 24, ry + rh - 1.5, tc, INK, text)
+def draw_still(y0):
+    t1 = "STILL TO COME (UTC): "
+    w1 = measure(t1, BOLD, 11, 0.3)
+    draw_text(MX, y0 + 9, t1, BOLD, 11, RED, 0.3)
+    draw_text(MX + w1, y0 + 9, STILL_TO_COME, REG, 11, INK)
 
 
-def footer_boxes(cv, y0, y1):
-    # map box
-    cv.fill_rect(10, y0, 690, y1, PAPER)
-    cv.frame(10, y0, 690, y1, (40, 36, 30), 1.5)
-    mc = fit_cap("WHERE IT HAPPENED", 11.0, 660)
-    draw_text(cv, 16, y0 + 15, mc, RED, "WHERE IT HAPPENED", bold=True)
-    draw_map(cv, 14, y0 + 18, 662, 78)
-    for i, ln in enumerate(MAP_LEGEND):
-        lc = fit_cap(ln, 9.0, 662)
-        draw_text(cv, 16, y0 + 18 + 78 + 12 + i * 11.5, lc, INK, ln)
-    # date check box
-    cv.fill_rect(696, y0, 1014, y0 + 64, PAPER)
-    cv.frame(696, y0, 1014, y0 + 64, (40, 36, 30), 1.5)
-    cv.fill_rect(696, y0, 1014, y0 + 14, RED)
-    dc = fit_cap("DATE CHECK - NOT ON THIS PAGE", 10.0, 306)
-    draw_text(cv, 702, y0 + 11, dc, (255, 255, 255),
-              "DATE CHECK - NOT ON THIS PAGE", bold=True)
-    yy = y0 + 14
-    for ln in DATE_CHECK:
-        lc = fit_cap(ln, 8.5, 306)
-        draw_text(cv, 702, yy + lc + 1.5, lc, INK, ln)
-        yy += 9.2
-    # how sure box
-    hy = y0 + 68
-    cv.fill_rect(696, hy, 1014, y1, PAPER)
-    cv.frame(696, hy, 1014, y1, (40, 36, 30), 1.5)
-    cv.fill_rect(696, hy, 1014, hy + 13, RED)
-    hc = fit_cap("HOW SURE", 10.0, 306)
-    draw_text(cv, 702, hy + 10.5, hc, (255, 255, 255), "HOW SURE",
-              bold=True)
-    lines = []
-    for (lab, col, rest) in HOW_SURE:
-        if lab is None:
-            lines.append([(rest, INK, False)])
-        elif lab == "REPORTED":
-            lines.append([("REPORTED", (220, 140, 20), True),
-                          (" one named outlet;", INK, False)])
-            lines.append([("CLAIM", (200, 40, 40), True),
-                          (" one side\u2019s word", INK, False)])
-        else:
-            lines.append([(lab, col, True), (rest, INK, False)])
-    # wrap the long closing sentence across two lines if needed
-    tail = "Every story happened on, or was first reported on, Saturday 28 November 2026."
-    tail_lines = wrap(tail, 306, 8.0)
-    lines = lines[:4] + [[(t, INK, False)] for t in tail_lines]
-    yy = hy + 13
-    for segs in lines:
-        full = "".join(s for (s, _, _) in segs)
-        lc = fit_cap(full, 8.0, 306)
-        xx = 702
-        for (s, col, bold) in segs:
-            xx = draw_text(cv, xx, yy + lc + 1.0, lc, col, s, bold=bold)
-        yy += 8.2
-
-
-# ---------------------------------------------------------------- page
-def draw_page(cv):
-    cv.frame(4, 4, 1020, 1020, (60, 55, 45), 2.0)
-    tc = fit_cap(TOP_LINE, 8.5, 1000)
-    draw_centered(cv, 512, 15, tc, INK, TOP_LINE)
-    mc = fit_cap(MASTHEAD, 48, 990)
-    draw_centered(cv, 512, 70, mc, INK, MASTHEAD, bold=True)
-    cv.fill_rect(10, 76, 1014, 78.5, RED)
-    sc = fit_cap(SUBHEAD, 12.5, 1000)
-    draw_centered(cv, 512, 92, sc, RED, SUBHEAD)
-    # chips row
-    cc = 10.5
-    while True:
-        widths = [text_width(t, cc) + 12 for (t, _) in CHIPS]
-        if sum(widths) + 3 * 9 <= 1004 or cc <= 7.0:
-            break
-        cc -= 0.25
-    xx = 10
-    for (t, col), wd in zip(CHIPS, widths):
-        cv.fill_rect(xx, 98, xx + wd, 114, col)
-        draw_centered(cv, xx + wd / 2, 110.5, cc, (255, 255, 255), t,
-                      bold=True)
-        xx += wd + 3
-    # UTC strip
-    cv.fill_rect(10, 116, 1014, 132, NAVY)
-    uc = fit_cap(UTC_LINE, 10.5, 1000)
-    draw_text(cv, 12, 128.5, uc, (255, 255, 255), UTC_LINE)
-    # heroes + sidebar
-    for i, hero in enumerate(HEROES):
-        hero_panel(cv, 10 + i * 256, 136, 252, 236, hero)
-    sidebar(cv, 778, 136, 236, 236)
-    # mediums
-    for i, med in enumerate(MEDIUMS[:5]):
-        medium_panel(cv, 10 + i * 201, 376, 197, 164, med)
-    for i, med in enumerate(MEDIUMS[5:]):
-        medium_panel(cv, 10 + i * 201, 542, 197, 150, med)
-    # also
-    also_section(cv, 694, 870)
-    # still to come
-    stc = fit_cap(STILL, 10.5, 1004)
-    lab = "STILL TO COME (UTC):  "
-    lw = text_width(lab, stc)
-    draw_text(cv, 10, 880, stc, RED, lab, bold=True)
-    draw_text(cv, 10 + lw, 880, stc, INK, STILL[len("STILL TO COME (UTC):  "):])
-    # bottom boxes
-    footer_boxes(cv, 884, 1018)
+def draw_bottom(y0):
+    # map, left -- title sits inside the map over the empty Pacific
+    fill_rect(MX, y0, 700, y0 + 80, (168, 200, 224))
+    stroke_rect(MX, y0, 700, y0 + 80, INK, 1)
+    draw_map(MX + 1, y0 + 1, 699, y0 + 79)
+    draw_text(MX + 6, y0 + 12, "WHERE IT HAPPENED", BOLD, 11, RED, 0.4)
+    draw_text(MX, y0 + 92, MAP_LEGEND, REG, 9.5, INK)
+    # right column: date check + how sure
+    rx = 708
+    rw = W - MX - rx
+    # DATE CHECK
+    fill_rect(rx, y0, rx + rw, y0 + 11, RED)
+    draw_text(rx + 5, y0 + 9.5 * 0.70 + 2.0, "DATE CHECK \u2014 NOT ON THIS PAGE",
+              BOLD, 9.5, (255, 255, 255), 0.3)
+    stroke_rect(rx, y0, rx + rw, y0 + 56, INK, 1)
+    for i, (what, when) in enumerate(DATE_CHECK):
+        by = y0 + 18 + i * 8.8
+        draw_text(rx + 5, by, what + " \u2014 ", REG, 8, INK)
+        w1 = measure(what + " \u2014 ", REG, 8)
+        draw_text(rx + 5 + w1, by, when, BOLD, 8, RED)
+    # HOW SURE
+    hy = y0 + 58
+    fill_rect(rx, hy, rx + rw, hy + 11, RED)
+    draw_text(rx + 5, hy + 9.5 * 0.70 + 2.0, "HOW SURE", BOLD, 9.5,
+              (255, 255, 255), 0.3)
+    stroke_rect(rx, hy, rx + rw, y0 + 106, INK, 1)
+    for i, (label, defi) in enumerate(HOW_SURE):
+        by = hy + 18 + i * 8.5
+        lw = measure(label + " ", BOLD, 8, 0.3)
+        draw_text(rx + 5, by, label + " ", BOLD, 8, RED, 0.3)
+        draw_text(rx + 5 + lw, by, defi, REG, 8, INK)
+    # closing line, centred under the map
+    w = measure(HOW_SURE_FOOT, REG, 9)
+    draw_text((700 - w) / 2.0, y0 + 101, HOW_SURE_FOOT, REG, 9, INK)
 
 
 def main():
-    if DEBUG:
-        bad = check_glyphs()
-        print("glyph bbox violations:", bad if bad else "none")
-    cv = Canvas()
-    draw_page(cv)
-    outdir = os.environ.get("OUTPUT") or os.environ.get("OUTDIR") or "/output"
-    os.makedirs(outdir, exist_ok=True)
+    fill_rect(0, 0, W, H, PAPER)
+    draw_top()
+    # heroes + numbers sidebar
+    hx = [MX, MX + 252, MX + 504, MX + 756]
+    for i, hero in enumerate(HEROES):
+        draw_hero(hx[i], 158, hero, i)
+    draw_sidebar(hx[3], 158)
+    # mediums, two rows of five
+    for r in range(2):
+        for c in range(5):
+            med = MEDIUMS[r * 5 + c]
+            draw_medium(MX + c * 201.5, 370 + r * 148, med)
+    draw_also(666)
+    draw_still(898)
+    draw_bottom(914)
+    outdir = "/output" if os.path.isdir("/output") else "."
     path = os.path.join(outdir, "entry.png")
-    write_png(path, cv.downsample())
-    print("wrote %s (%d bytes)" % (path, os.path.getsize(path)))
+    n = write_png(path, FB, W, H)
+    sys.stderr.write("wrote %s %d bytes\n" % (path, n))
 
 
 if __name__ == "__main__":
